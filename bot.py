@@ -29,113 +29,24 @@ CASHBACK_10000 = int(os.getenv("CASHBACK_10000", "10000"))
 CASHBACK_7000 = int(os.getenv("CASHBACK_7000", "7000"))
 CASHBACK_5000 = int(os.getenv("CASHBACK_5000", "5000"))
 CASHBACK_3000 = int(os.getenv("CASHBACK_3000", "3000"))
+
 PRODUCTS = {
-    "pods_pro_2": {
-        "uz": "🎧 Pods Pro 2",
-        "ru": "🎧 Pods Pro 2",
-        "options": {
-            "photo_text": 10000,
-            "text_only": 7000,
-            "stars_only": 5000,
-        },
-    },
-
-    "pods_pro_3": {
-        "uz": "🎧 Pods Pro 3",
-        "ru": "🎧 Pods Pro 3",
-        "options": {
-            "photo_text": 10000,
-            "text_only": 7000,
-            "stars_only": 5000,
-        },
-    },
-
-    "smart_watch": {
-        "uz": "⌚ Smart Watch",
-        "ru": "⌚ Smart Watch",
-        "options": {
-            "photo_text": 10000,
-            "text_only": 7000,
-            "stars_only": 5000,
-        },
-    },
-
-    "charger_20w_2pin": {
-        "uz": "🔌 20W 2-pin Iphone zaryadlovchi",
-        "ru": "🔌 Зарядное устройство Iphone 20W, 2-pin",
-        "options": {
-            "photo_text": 5000,
-            "text_only": 3000,
-        },
-    },
-
-    "charger_20w_3pin": {
-        "uz": "🔌 20W  3-pin Iphone zaryadlovchi",
-        "ru": "🔌 Зарядное устройство Iphone 20W, 3-pin",
-        "options": {
-            "photo_text": 5000,
-            "text_only": 3000,
-        },
-    },
-
-    "charger_25w": {
-        "uz": "🔌 25W Iphone zaryadlovchi",
-        "ru": "🔌 Зарядное устройство Iphone 25W",
-        "options": {
-            "photo_text": 5000,
-            "text_only": 3000,
-        },
-    },
-
-    "samsung_charger": {
-        "uz": "🔌 Samsung zaryadlovchi 45W",
-        "ru": "🔌 Зарядное устройство Samsung 45W",
-        "options": {
-            "any_review": 3000,
-        },
-    },
-
-    "charger_20w_3pin_set": {
-        "uz": "🔌 20W 3-pin to'plam: galovka + kabel",
-        "ru": "🔌 Комплект 20W 3-pin: блок + кабель",
-        "options": {
-            "photo_text": 10000,
-            "text_only": 7000,
-            "stars_only": 5000,
-        },
-    },
-
-    "charger_35w_typec": {
-        "uz": "🔌 35W Type-C → Type-C Iphone zaryadlovchi",
-        "ru": "🔌 Зарядное устройство Iphone 35W Type-C → Type-C",
-        "options": {
-            "photo_text": 5000,
-            "text_only": 3000,
-        },
-    },
+    "pods_pro_2": {"uz": "🎧 Pods Pro 2 — 169 000 so'm", "ru": "🎧 Pods Pro 2 — 169 000 сум", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
+    "pods_pro_2_99": {"uz": "🎧 Pods Pro 2 — 99 000 so'm", "ru": "🎧 Pods Pro 2 — 99 000 сум", "options": {"photo_text": 5000, "text_only": 3000}},
+    "pods_pro_3": {"uz": "🎧 Pods Pro 3", "ru": "🎧 Pods Pro 3", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
+    "smart_watch": {"uz": "⌚ Smart Watch", "ru": "⌚ Smart Watch", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
+    "charger_20w_2pin": {"uz": "🔌 20W 2-pin zaryadlovchi", "ru": "🔌 Зарядное устройство 20W, 2-pin", "options": {"photo_text": 5000, "text_only": 3000}},
+    "charger_20w_3pin": {"uz": "🔌 20W 3-pin zaryadlovchi", "ru": "🔌 Зарядное устройство 20W, 3-pin", "options": {"photo_text": 5000, "text_only": 3000}},
+    "charger_25w": {"uz": "🔌 25W zaryadlovchi", "ru": "🔌 Зарядное устройство 25W", "options": {"photo_text": 5000, "text_only": 3000}},
+    "samsung_charger": {"uz": "🔌 Samsung zaryadlovchi", "ru": "🔌 Зарядное устройство Samsung", "options": {"text_only": 3000}},
+    "charger_20w_3pin_set": {"uz": "🔌 20W 3-pin to'plam: galovka + kabel", "ru": "🔌 Комплект 20W 3-pin: блок + кабель", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
+    "charger_35w_typec": {"uz": "🔌 35W Type-C → Type-C zaryadlovchi", "ru": "🔌 Зарядное устройство 35W Type-C → Type-C", "options": {"photo_text": 5000, "text_only": 3000}},
 }
 
-
 REVIEW_LABELS = {
-    "photo_text": {
-        "uz": "5⭐ + matnli sharh + rasm",
-        "ru": "5⭐ + текстовый отзыв + фото",
-    },
-
-    "text_only": {
-        "uz": "5⭐ + matnli sharh, rasmsiz",
-        "ru": "5⭐ + текстовый отзыв без фото",
-    },
-
-    "stars_only": {
-        "uz": "Faqat 5⭐",
-        "ru": "Только 5⭐",
-    },
-
-    "any_review": {
-        "uz": "5⭐ sharh — rasmli yoki rasmsiz",
-        "ru": "Отзыв 5⭐ — с фото или без фото",
-    },
+    "photo_text": {"uz": "5⭐ + matnli sharh + rasm", "ru": "5⭐ + текстовый отзыв + фото"},
+    "text_only": {"uz": "5⭐ + matnli sharh, rasmsiz", "ru": "5⭐ + текстовый отзыв без фото"},
+    "stars_only": {"uz": "faqat 5⭐", "ru": "только 5⭐"},
 }
 
 # Bir kunda bir xaridor necha marta cashback so'rashi mumkin
@@ -778,7 +689,6 @@ def complaint_type_keyboard(lang="uz"):
             ("📦 Качество товара", "quality"),
             ("🚚 Доставка", "delivery"),
             ("📦 Упаковка", "packaging"),
-            ("💰 По cashback", "cashback"),
             ("👤 Связь с продавцом", "seller_contact"),
             ("📝 Другой вопрос", "other"),
         ]
@@ -787,7 +697,6 @@ def complaint_type_keyboard(lang="uz"):
             ("📦 Mahsulot sifati", "quality"),
             ("🚚 Yetkazib berish", "delivery"),
             ("📦 Qadoqlash", "packaging"),
-            ("💰 Cashback bo'yicha", "cashback"),
             ("👤 Sotuvchi bilan aloqa", "seller_contact"),
             ("📝 Boshqa masala", "other"),
         ]
@@ -891,7 +800,6 @@ def complaint_type_name(value, lang="uz"):
         "quality": ("📦 Mahsulot sifati", "📦 Качество товара"),
         "delivery": ("🚚 Yetkazib berish", "🚚 Доставка"),
         "packaging": ("📦 Qadoqlash", "📦 Упаковка"),
-        "cashback": ("💰 Cashback bo'yicha", "💰 По cashback"),
         "seller_contact": ("👤 Sotuvchi bilan aloqa", "👤 Связь с продавцом"),
         "other": ("📝 Boshqa masala", "📝 Другой вопрос"),
     }
@@ -1162,67 +1070,20 @@ async def cash_review(callback: CallbackQuery, state: FSMContext):
     await callback.message.edit_text("📸 Endi «Qoldirilgan sharhlar» bo'limidan skrinshot yuboring." if lang == "uz" else "📸 Теперь отправьте скриншот из раздела «Оставленные отзывы».")
     await state.set_state(CashbackState.waiting_screenshot); await callback.answer()
 
+
 @dp.message(CashbackState.waiting_screenshot)
-async def cashback_screenshot(
-    message: Message,
-    state: FSMContext
-):
+async def cashback_screenshot(message: Message, state: FSMContext):
     lang = get_user_language(message.from_user.id)
-
-    # AI yoki OCR tekshiruvi mavjud emas.
-    # Bot faqat rasmni qabul qiladi.
-    # Rasm mazmunini admin qo'lda tekshiradi.
-
     if message.photo:
-        file_id = message.photo[-1].file_id
-        unique_id = message.photo[-1].file_unique_id
-
-    elif (
-        message.document
-        and message.document.mime_type
-        and message.document.mime_type.startswith("image/")
-    ):
-        file_id = message.document.file_id
-        unique_id = message.document.file_unique_id
-
+        file_id = message.photo[-1].file_id; unique_id = message.photo[-1].file_unique_id
+    elif message.document:
+        file_id = message.document.file_id; unique_id = message.document.file_unique_id
     else:
-        await message.answer(
-            (
-                "❌ Skrinshot qabul qilinmadi.\n\n"
-                "Iltimos, skrinshotni rasm yoki rasm fayli "
-                "ko'rinishida yuboring."
-            )
-            if lang == "uz"
-            else
-            (
-                "❌ Скриншот не принят.\n\n"
-                "Пожалуйста, отправьте скриншот как фотографию "
-                "или файл изображения."
-            )
-        )
-        return
-
-    await state.update_data(
-        screenshot_file_id=file_id,
-        screenshot_unique_id=unique_id,
-    )
-
-    await message.answer(
-        (
-            "2-qadam: Karta raqamingizni yuboring.\n\n"
-            "Masalan:\n"
-            "8600 1234 5678 9012"
-        )
-        if lang == "uz"
-        else
-        (
-            "Шаг 2: Отправьте номер карты.\n\n"
-            "Например:\n"
-            "8600 1234 5678 9012"
-        )
-    )
-
+        await message.answer("Iltimos, skrinshotni rasm yoki fayl ko'rinishida yuboring." if lang == "uz" else "Отправьте скриншот как фото или файл."); return
+    await state.update_data(screenshot_file_id=file_id, screenshot_unique_id=unique_id)
+    await message.answer("2-qadam: Karta raqamingizni yuboring.\nMasalan: 8600 1234 5678 9012" if lang == "uz" else "Шаг 2: Отправьте номер карты.")
     await state.set_state(CashbackState.waiting_card)
+
 
 @dp.message(CashbackState.waiting_card)
 async def cashback_card(message: Message, state: FSMContext):
@@ -1243,7 +1104,7 @@ async def cashback_owner(message: Message, state: FSMContext):
     conn.commit(); conn.close(); item=get_cashback_request_new(request_id)
     sent=await bot.send_photo(ADMIN_ID,item["screenshot_file_id"],caption=admin_cashback_caption(item),reply_markup=cashback_admin_keyboard_new(item))
     update_cashback_new(request_id,admin_chat_id=sent.chat.id,admin_message_id=sent.message_id)
-    await message.answer("✅ Cashback arizangiz qabul qilindi. Admin 24 soat ichida ko'rib chiqadi." if lang == "uz" else "✅ Заявка принята. Администратор рассмотрит её в течение 24 часов.",reply_markup=main_menu(lang))
+    await message.answer("✅ Cashback arizangiz qabul qilindi. Admin 3 kun ichida ko'rib chiqadi." if lang == "uz" else "✅ Заявка принята. Администратор рассмотрит её в течение 3 дней.",reply_markup=main_menu(lang))
     await state.clear()
 
 
@@ -1255,7 +1116,7 @@ async def cash_approve(callback: CallbackQuery):
     update_cashback_new(request_id,status="approved",amount=amount); item=get_cashback_request_new(request_id)
     await edit_admin_cashback_card(item,cashback_approved_keyboard_new(request_id))
     lang=item["language"]; review=REVIEW_LABELS[item["review_type"]][lang]
-    await bot.send_message(item["telegram_id"],f"✅ Cashback arizangiz tasdiqlandi.\n\n{review} uchun {money(amount)} tasdiqlandi.\nTo'lov 24 soat ichida amalga oshiriladi." if lang=="uz" else f"✅ Заявка одобрена.\n\nЗа {review} одобрено {money(amount)}.\nВыплата будет произведена в течение 24 часов.")
+    await bot.send_message(item["telegram_id"],f"✅ Cashback arizangiz tasdiqlandi.\n\n{review} uchun {money(amount)} tasdiqlandi.\nTo'lov 3 kun ichida amalga oshiriladi." if lang=="uz" else f"✅ Заявка одобрена.\n\nЗа {review} одобрено {money(amount)}.\nВыплата будет произведена в течение 3 дней.")
     await callback.answer("Tasdiqlandi.")
 
 
@@ -1794,222 +1655,66 @@ async def admin_photo_file_id(message: Message, state: FSMContext):
 # =========================
 
 @dp.message(F.text & ~F.text.startswith("/"))
-async def free_message(
-    message: Message,
-    state: FSMContext
-):
-    # Adminning oddiy xabarlarini bu handler qabul qilmaydi.
+async def free_message(message: Message, state: FSMContext):
     if message.from_user.id == ADMIN_ID:
         return
 
-    known_buttons = [
-        "💰 Cashback olish",
-        "💰 Получить cashback",
-
-        "📝 Shikoyat qoldirish",
-        "📝 Оставить жалобу",
-
-        "🌐 Tilni o'zgartirish",
-        "🌐 Изменить язык",
-
-        "🧾 Chek so'rash",
-        "🧾 Запросить чек",
-
-        "⏭ O'tkazib yuborish",
-        "⏭ Пропустить",
-    ]
-
-    # Menyu tugmalari erkin xabar sifatida adminga bormaydi.
-    if message.text in known_buttons:
+    # Cashback yoki shikoyat jarayoni davom etayotgan bo'lsa,
+    # tegishli state handlerlari xabarni o'zi qabul qiladi.
+    current_state = await state.get_state()
+    if current_state is not None:
         return
 
     lang = get_user_language(message.from_user.id)
-
-    # Xaridorning eski yoki tugallanmay qolgan state holati
-    # erkin xabar yuborishga to'sqinlik qilmasligi uchun
-    # state tozalanadi.
-    current_state = await state.get_state()
-
-    if current_state is not None:
-        await state.clear()
-
-    if not ADMIN_ID:
-        await message.answer(
-            (
-                "❌ Hozircha admin bilan bog'lanib bo'lmadi. "
-                "Keyinroq qayta urinib ko'ring."
-            )
-            if lang == "uz"
-            else
-            (
-                "❌ Сейчас не удалось связаться с администратором. "
-                "Попробуйте позже."
-            ),
-            reply_markup=main_menu(lang),
-        )
-        return
-
-    username = (
-        f"@{message.from_user.username}"
-        if message.from_user.username
-        else message.from_user.full_name
-    )
-
-    admin_text = (
-        "💬 Xaridor xabar yozdi\n\n"
-        f"👤 Xaridor: {username}\n"
-        f"🆔 Telegram ID: {message.from_user.id}\n\n"
-        f"📝 Xabar:\n{message.text}"
-    )
-
-    keyboard = InlineKeyboardBuilder()
-
-    keyboard.button(
-        text="✉️ Javob berish",
-        callback_data=f"free_reply:{message.from_user.id}",
-    )
-
-    keyboard.adjust(1)
-
-    try:
-        await bot.send_message(
-            chat_id=ADMIN_ID,
-            text=admin_text,
-            reply_markup=keyboard.as_markup(),
-        )
-
-    except Exception as error:
-        logger.error(
-            f"Erkin xabarni adminga yuborishda xato: {error}"
-        )
-
-        await message.answer(
-            (
-                "❌ Xabarni adminga yuborishda xato yuz berdi. "
-                "Keyinroq qayta urinib ko'ring."
-            )
-            if lang == "uz"
-            else
-            (
-                "❌ Произошла ошибка при отправке сообщения "
-                "администратору. Попробуйте позже."
-            ),
-            reply_markup=main_menu(lang),
-        )
-        return
-
     await message.answer(
-        (
-            "✅ Xabaringiz adminga yuborildi.\n\n"
-            "Tez orada shu bot orqali javob beriladi."
-        )
+        "Murojaat yuborish uchun menyudan «Cashback olish» yoki «Shikoyat qoldirish» bo'limini tanlang."
         if lang == "uz"
-        else
-        (
-            "✅ Ваше сообщение отправлено администратору.\n\n"
-            "Ответ придёт через этого бота."
-        ),
-        reply_markup=main_menu(lang),
+        else "Чтобы отправить обращение, выберите в меню «Получить cashback» или «Оставить жалобу».",
+        reply_markup=main_menu(lang)
     )
 
 
 @dp.callback_query(F.data.startswith("free_reply:"))
-async def free_reply_callback(
-    callback: CallbackQuery,
-    state: FSMContext
-):
+async def free_reply_callback(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer(
-            "Ruxsat yo'q.",
-            show_alert=True,
-        )
+        await callback.answer("Ruxsat yo'q.", show_alert=True)
         return
 
-    try:
-        target_id = int(callback.data.split(":")[1])
-
-    except (ValueError, IndexError):
-        await callback.answer(
-            "Xaridor ID raqami noto'g'ri.",
-            show_alert=True,
-        )
-        return
-
-    # Adminning avvalgi state holati javob berishga
-    # to'sqinlik qilmasligi uchun tozalanadi.
-    await state.clear()
-
-    await state.update_data(
-        free_reply_target_id=target_id
-    )
-
-    await state.set_state(
-        AdminReplyState.waiting_free_reply
-    )
-
-    await callback.message.answer(
-        "✉️ Xaridorga yuboriladigan javobni yozing:"
-    )
-
+    target_id = int(callback.data.split(":")[1])
+    await state.update_data(free_reply_target_id=target_id)
+    await callback.message.answer("✉️ Xaridorga yuboriladigan javobni yozing:")
+    await state.set_state(AdminReplyState.waiting_free_reply)
     await callback.answer()
 
 
 @dp.message(AdminReplyState.waiting_free_reply)
-async def admin_free_reply(
-    message: Message,
-    state: FSMContext
-):
+async def admin_free_reply(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
 
-    if not message.text:
-        await message.answer(
-            "❌ Javobni matn ko'rinishida yuboring."
-        )
-        return
-
     data = await state.get_data()
-
     target_id = data.get("free_reply_target_id")
 
     if not target_id:
-        await message.answer(
-            "❌ Xaridor topilmadi."
-        )
-
+        await message.answer("Xaridor topilmadi.")
         await state.clear()
         return
 
     lang = get_user_language(target_id)
 
-    customer_text = (
-        f"✉️ Admin javobi:\n\n{message.text.strip()}"
-        if lang == "uz"
-        else
-        f"✉️ Ответ администратора:\n\n{message.text.strip()}"
-    )
-
     try:
         await bot.send_message(
-            chat_id=target_id,
-            text=customer_text,
-            reply_markup=main_menu(lang),
+            target_id,
+            f"✉️ Admin javobi:\n\n{message.text.strip()}",
+            reply_markup=main_menu(lang)
         )
-
-        await message.answer(
-            "✅ Javob xaridorga yuborildi."
-        )
-
-    except Exception as error:
-        logger.error(
-            f"Erkin javob yuborishda xato: {error}"
-        )
-
-        await message.answer(
-            "❌ Javobni xaridorga yuborishda xato yuz berdi."
-        )
+        await message.answer("✅ Javob xaridorga yuborildi.")
+    except Exception as e:
+        logger.error(f"Erkin javob yuborishda xato: {e}")
+        await message.answer("❌ Xabarni yuborishda xato.")
 
     await state.clear()
+
 # =========================
 # AVTOMATIK KUNLIK HISOBOT
 # =========================
