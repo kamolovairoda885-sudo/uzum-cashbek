@@ -40,7 +40,10 @@ PRODUCTS = {
     "charger_25w": {"uz": "🔌 25W zaryadlovchi", "ru": "🔌 Зарядное устройство 25W", "options": {"photo_text": 5000, "text_only": 3000}},
     "samsung_charger": {"uz": "🔌 Samsung zaryadlovchi", "ru": "🔌 Зарядное устройство Samsung", "options": {"text_only": 3000}},
     "charger_20w_3pin_set": {"uz": "🔌 20W 3-pin to'plam: galovka + kabel", "ru": "🔌 Комплект 20W 3-pin: блок + кабель", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
-    "charger_35w_typec": {"uz": "🔌 35W Type-C → Type-C zaryadlovchi", "ru": "🔌 Зарядное устройство 35W Type-C → Type-C", "options": {"photo_text": 5000, "text_only": 3000}},
+    "charger_35w_typec": {"uz": "🔌 35W Type-C → Type-C zaryadlovchi", "ru": "🔌 Зарядное устройство 35W Type-C → Type-C", "options": {"photo_text": 5000, "text_only": 3000}}, 
+    "microphone": {"uz": "🎤 Mikrofon", "ru": "🎤 Микрофон", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
+    "smart_bracelet": {"uz": "⌚ Smart Braslet", "ru": "⌚ Смарт-браслет", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
+
 }
 
 REVIEW_LABELS = {
