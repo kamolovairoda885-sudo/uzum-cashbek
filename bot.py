@@ -1,6 +1,9 @@
 import os
-import sqlite3
+import psycopg
+from psycopg_pool import ConnectionPool
 import uuid
+import json
+import re
 import logging
 from datetime import datetime, timezone, timedelta
 
@@ -40,10 +43,9 @@ PRODUCTS = {
     "charger_25w": {"uz": "🔌 25W zaryadlovchi", "ru": "🔌 Зарядное устройство 25W", "options": {"photo_text": 5000, "text_only": 3000}},
     "samsung_charger": {"uz": "🔌 Samsung zaryadlovchi", "ru": "🔌 Зарядное устройство Samsung", "options": {"text_only": 3000}},
     "charger_20w_3pin_set": {"uz": "🔌 20W 3-pin to'plam: galovka + kabel", "ru": "🔌 Комплект 20W 3-pin: блок + кабель", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
-    "charger_35w_typec": {"uz": "🔌 35W Type-C → Type-C zaryadlovchi", "ru": "🔌 Зарядное устройство 35W Type-C → Type-C", "options": {"photo_text": 5000, "text_only": 3000}}, 
+    "charger_35w_typec": {"uz": "🔌 35W Type-C → Type-C zaryadlovchi", "ru": "🔌 Зарядное устройство 35W Type-C → Type-C", "options": {"photo_text": 5000, "text_only": 3000}},
     "microphone": {"uz": "🎤 Mikrofon", "ru": "🎤 Микрофон", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
     "smart_bracelet": {"uz": "⌚ Smart Braslet", "ru": "⌚ Смарт-браслет", "options": {"photo_text": 10000, "text_only": 7000, "stars_only": 5000}},
-
 }
 
 REVIEW_LABELS = {
@@ -64,7 +66,46 @@ GUIDE_PHOTO_2 = "AgACAgIAAxkBAAIDM2o4_-KOnd6p4SsOp7OIIscJmwZpAAKEGGsbR4DISfITu_K
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-DB_NAME = "cashback_bot.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL topilmadi. Railway Variables bo‘limiga PostgreSQL ulanishini kiriting.")
+# Railway PostgreSQL URI: postgres://... and postgresql://... are supported.
+_db_pool = ConnectionPool(conninfo=DATABASE_URL, min_size=1, max_size=6, open=False)
+
+class PgCursor:
+    """Existing SQLite-style '?' bound params mapped to psycopg '%s' safely."""
+    def __init__(self, cursor):
+        self._cursor = cursor
+    def execute(self, sql, params=None):
+        self._cursor.execute(sql.replace('?', '%s'), params)
+        return self
+    def fetchone(self):
+        return self._cursor.fetchone()
+    def fetchall(self):
+        return self._cursor.fetchall()
+    @property
+    def description(self):
+        return self._cursor.description
+
+class PgDb:
+    def __init__(self):
+        self._conn = _db_pool.getconn()
+        self._closed = False
+    def cursor(self):
+        return PgCursor(self._conn.cursor())
+    def execute(self, sql, params=None):
+        return self.cursor().execute(sql, params)
+    def commit(self):
+        self._conn.commit()
+    def rollback(self):
+        self._conn.rollback()
+    def close(self):
+        if not self._closed:
+            try:
+                self._conn.rollback()   # close unfinished read transactions safely
+            finally:
+                _db_pool.putconn(self._conn)
+                self._closed = True
 UZ_TZ = timezone(timedelta(hours=5))
 
 # Faqat chek so'rash uchun pending (kichik, xotirada saqlash mumkin)
@@ -85,7 +126,7 @@ def today_text():
 
 
 def db():
-    return sqlite3.connect(DB_NAME)
+    return PgDb()
 
 
 def init_db():
@@ -94,7 +135,7 @@ def init_db():
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS users (
-            telegram_id INTEGER PRIMARY KEY,
+            telegram_id BIGINT PRIMARY KEY,
             full_name TEXT,
             username TEXT,
             language TEXT DEFAULT 'uz',
@@ -105,7 +146,7 @@ def init_db():
     cur.execute("""
         CREATE TABLE IF NOT EXISTS cashback_requests (
             request_id TEXT PRIMARY KEY,
-            telegram_id INTEGER,
+            telegram_id BIGINT,
             username TEXT,
             full_name TEXT,
             language TEXT,
@@ -121,7 +162,7 @@ def init_db():
     cur.execute("""
         CREATE TABLE IF NOT EXISTS complaints (
             complaint_id TEXT PRIMARY KEY,
-            telegram_id INTEGER,
+            telegram_id BIGINT,
             username TEXT,
             full_name TEXT,
             language TEXT,
@@ -138,8 +179,8 @@ def init_db():
     """)
 
     # Cashback tizimining yangi ustunlari. Eski baza ham saqlanib qoladi.
-    cur.execute("PRAGMA table_info(cashback_requests)")
-    existing_columns = {row[1] for row in cur.fetchall()}
+    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='cashback_requests'")
+    existing_columns = {row[0] for row in cur.fetchall()}
     new_columns = {
         "product_key": "TEXT",
         "product_name": "TEXT",
@@ -147,7 +188,7 @@ def init_db():
         "requested_amount": "INTEGER DEFAULT 0",
         "screenshot_file_id": "TEXT",
         "screenshot_unique_id": "TEXT",
-        "admin_chat_id": "INTEGER",
+        "admin_chat_id": "BIGINT",
         "admin_message_id": "INTEGER",
         "close_reason": "TEXT",
         "check_requested": "INTEGER DEFAULT 0",
@@ -262,7 +303,7 @@ def get_daily_cashback_count(telegram_id):
     conn = db()
     cur = conn.cursor()
     cur.execute(
-        "SELECT COUNT(*) FROM cashback_requests WHERE telegram_id = ? AND DATE(created_at) = ?",
+        "SELECT COUNT(*) FROM cashback_requests WHERE telegram_id = ? AND LEFT(created_at, 10) = ?",
         (telegram_id, today_text())
     )
     count = cur.fetchone()[0]
@@ -351,14 +392,14 @@ def get_report_stats():
             cur.execute(
                 """SELECT COUNT(*), COALESCE(SUM(amount), 0)
                    FROM cashback_requests
-                   WHERE status IN ('paid') AND DATE(created_at) BETWEEN ? AND ?""",
+                   WHERE status IN ('paid') AND LEFT(COALESCE(paid_at,updated_at), 10) BETWEEN ? AND ?""",
                 (date_from, date_to)
             )
         else:
             cur.execute(
                 """SELECT COUNT(*), COALESCE(SUM(amount), 0)
                    FROM cashback_requests
-                   WHERE status IN ('paid') AND DATE(created_at) = ?""",
+                   WHERE status IN ('paid') AND LEFT(COALESCE(paid_at,updated_at), 10) = ?""",
                 (date_from,)
             )
         return cur.fetchone()
@@ -366,7 +407,7 @@ def get_report_stats():
     def pending_cashback(date_from=None):
         if date_from:
             cur.execute(
-                "SELECT COUNT(*) FROM cashback_requests WHERE status = 'pending' AND DATE(created_at) = ?",
+                "SELECT COUNT(*) FROM cashback_requests WHERE status = 'pending' AND LEFT(created_at, 10) = ?",
                 (date_from,)
             )
         else:
@@ -376,12 +417,12 @@ def get_report_stats():
     def complaint_stats(date_from, date_to=None):
         if date_to:
             cur.execute(
-                "SELECT COUNT(*) FROM complaints WHERE DATE(created_at) BETWEEN ? AND ?",
+                "SELECT COUNT(*) FROM complaints WHERE LEFT(created_at, 10) BETWEEN ? AND ?",
                 (date_from, date_to)
             )
         else:
             cur.execute(
-                "SELECT COUNT(*) FROM complaints WHERE DATE(created_at) = ?",
+                "SELECT COUNT(*) FROM complaints WHERE LEFT(created_at, 10) = ?",
                 (date_from,)
             )
         return cur.fetchone()[0]
@@ -630,6 +671,964 @@ ADMIN_TEMPLATES = {
 }
 
 
+
+# =========================
+# NEWX — boshqariladigan ikki tilli shablonlar
+# =========================
+from html import escape as html_escape
+from string import Formatter
+
+AUTO_DEFAULTS = {'approved': ('✅ Cashback tasdiqlandi!',
+              '🎉 Hurmatli mijoz!\n'
+              '\n'
+              'Cashback olish uchun yuborgan arizangiz tekshirildi va tasdiqlandi.\n'
+              '\n'
+              '📋 Ariza: #{raqam}\n'
+              '📦 Mahsulot: {mahsulot}\n'
+              '💰 Cashback: {summa} so‘m\n'
+              '💳 Karta: {karta}\n'
+              '\n'
+              'Tasdiqlangan cashback 3 kun ichida kartangizga o‘tkaziladi. To‘lov amalga oshirilgach, ushbu '
+              'bot orqali sizga alohida xabar yuboramiz.\n'
+              '\n'
+              '💚 Ishonchingiz uchun rahmat!',
+              '🎉 Уважаемый покупатель!\n'
+              '\n'
+              'Мы проверили и одобрили вашу заявку на кешбэк.\n'
+              '\n'
+              '📋 Заявка: #{raqam}\n'
+              '📦 Товар: {mahsulot}\n'
+              '💰 Кешбэк: {summa} сум\n'
+              '💳 Карта: {karta}\n'
+              '\n'
+              'Одобренная сумма будет перечислена на вашу карту в течение 3 дней. После перевода мы отправим '
+              'отдельное уведомление в этом боте.\n'
+              '\n'
+              '💚 Спасибо за доверие!'),
+ 'paid': ('💳 Cashback to‘landi',
+          '💳 Hurmatli mijoz!\n'
+          '\n'
+          'Sizning cashback arizangiz bo‘yicha to‘lov amalga oshirildi.\n'
+          '\n'
+          '📋 Ariza: #{raqam}\n'
+          '📦 Mahsulot: {mahsulot}\n'
+          '💰 To‘langan summa: {summa} so‘m\n'
+          '💳 Karta: {karta}\n'
+          '📅 To‘lov sanasi: {sana}\n'
+          '\n'
+          'Iltimos, karta balansingizni tekshiring. Mablag‘ ko‘rinmasa, bank operatsiyasi aks etishini biroz '
+          'tekshirib, so‘ng botdagi «Shikoyat qoldirish» bo‘limi orqali bizga murojaat qilishingiz mumkin.\n'
+          '\n'
+          '💚 Xaridingiz uchun rahmat!',
+          '💳 Уважаемый покупатель!\n'
+          '\n'
+          'Кешбэк по вашей заявке выплачен.\n'
+          '\n'
+          '📋 Заявка: #{raqam}\n'
+          '📦 Товар: {mahsulot}\n'
+          '💰 Выплачено: {summa} сум\n'
+          '💳 Карта: {karta}\n'
+          '📅 Дата выплаты: {sana}\n'
+          '\n'
+          'Пожалуйста, проверьте баланс карты. Если поступление не отображается, обратитесь через раздел '
+          '«Жалоба» в этом боте.\n'
+          '\n'
+          '💚 Спасибо за покупку!'),
+ 'no_photo': ('📷 Rasmli sharh yo‘q',
+              '📷 Hurmatli mijoz!\n'
+              '\n'
+              'Arizangizni tekshirdik. Tanlagan cashback turi uchun rasmli sharh talab etiladi, lekin '
+              'yuborgan ma’lumotlarda mahsulot rasmi ko‘rinmadi.\n'
+              '\n'
+              '✅ Nima qilish kerak? Uzum Market ilovasidagi sharhingizni tekshiring. Agar rasmli sharh uchun '
+              'ariza topshirmoqchi bo‘lsangiz, mahsulot fotosuratini qo‘shing va sharh e’lon qilingach '
+              '«Qoldirilgan sharhlar» bo‘limidan aniq skrinshot yuboring. Boshqa cashback turi uchun ariza '
+              'topshirgan bo‘lsangiz, shu bot orqali murojaat qiling.\n'
+              '\n'
+              'Hozirgi ariza tasdiqlanmadi. Tushunganingiz uchun rahmat!',
+              '📷 Уважаемый покупатель!\n'
+              '\n'
+              'Мы проверили заявку. Для выбранного типа кешбэка требуется отзыв с фотографией, однако на '
+              'предоставленных материалах фото товара не видно.\n'
+              '\n'
+              '✅ Что делать? Проверьте отзыв в Uzum Market. Если подаёте заявку за отзыв с фото, добавьте '
+              'реальную фотографию и после публикации отправьте чёткий скриншот из раздела «Оставленные '
+              'отзывы». Если вы выбрали другой тип кешбэка, свяжитесь с нами через бот.\n'
+              '\n'
+              'Текущая заявка не одобрена. Спасибо за понимание!'),
+ 'bad': ('📸 Skrinshot noto‘g‘ri',
+         '📸 Hurmatli mijoz!\n'
+         '\n'
+         'Arizangizga biriktirilgan skrinshotdan sharhingizni to‘liq tekshira olmadik: mahsulot, sharh yoki '
+         'unga ilova qilingan foto yetarlicha aniq ko‘rinmagan.\n'
+         '\n'
+         '✅ To‘g‘ri skrinshot olish uchun:\n'
+         '1. Uzum Market ilovasini oching.\n'
+         '2. Profil → «Qoldirilgan sharhlar» bo‘limiga kiring.\n'
+         '3. Tegishli mahsulot sharhini oching.\n'
+         '4. Mahsulot nomi va rasmli sharh aniq ko‘rinadigan to‘liq skrinshot oling.\n'
+         '5. Bot orqali qayta murojaat qiling.\n'
+         '\n'
+         '❌ Hozirgi ariza tasdiqlanmadi. Yordamingiz uchun rahmat!',
+         '📸 Уважаемый покупатель!\n'
+         '\n'
+         'По приложенному скриншоту мы не смогли полностью проверить отзыв: товар, отзыв или фотография '
+         'видны недостаточно чётко.\n'
+         '\n'
+         '✅ Как сделать правильный скриншот:\n'
+         '1. Откройте Uzum Market.\n'
+         '2. Перейдите в профиль → «Оставленные отзывы».\n'
+         '3. Откройте отзыв о нужном товаре.\n'
+         '4. Сделайте полный скриншот, где чётко видны товар и отзыв с фотографией.\n'
+         '5. Подайте заявку повторно.\n'
+         '\n'
+         '❌ Текущая заявка не одобрена. Спасибо!'),
+ 'unpublished': ('🕒 Sharh e’lon qilinmagan',
+                 '🕒 Hurmatli mijoz!\n'
+                 '\n'
+                 'Arizangizni tekshirish vaqtida sharhingiz Uzum Marketda e’lon qilinganini tasdiqlay '
+                 'olmadik. Sharh hali moderatsiyada bo‘lishi mumkin.\n'
+                 '\n'
+                 '✅ Iltimos, ilovadagi sharh holatini tekshiring. E’lon qilingach, «Qoldirilgan sharhlar» '
+                 'bo‘limidan mahsulot va sharh aniq ko‘rinadigan yangi skrinshot oling va qayta murojaat '
+                 'qiling.\n'
+                 '\n'
+                 '❌ Hozirgi ariza tasdiqlanmadi. Tushunganingiz uchun rahmat!',
+                 '🕒 Уважаемый покупатель!\n'
+                 '\n'
+                 'При проверке нам не удалось подтвердить публикацию вашего отзыва на Uzum Market. Возможно, '
+                 'отзыв ещё находится на модерации.\n'
+                 '\n'
+                 '✅ Проверьте статус отзыва. После публикации сделайте скриншот из раздела «Оставленные '
+                 'отзывы», где видны товар и отзыв, и подайте заявку повторно.\n'
+                 '\n'
+                 '❌ Текущая заявка не одобрена. Спасибо за понимание!'),
+ 'wrong': ('🏪 Boshqa do‘kon mahsuloti',
+           '🏪 Hurmatli mijoz!\n'
+           '\n'
+           'Tekshiruv natijasida taqdim etilgan xarid NEWX do‘koniga tegishli ekanini tasdiqlay olmadik.\n'
+           '\n'
+           '📌 Cashback dasturi NEWX do‘konining aksiyada qatnashayotgan mahsulotlariga amal qiladi.\n'
+           '\n'
+           '✅ Uzum Market buyurtmangizda sotuvchi nomini tekshiring. Agar mahsulot NEWX do‘konidan olingan '
+           'bo‘lsa, buyurtma va sharh ma’lumotlarini aniqlashtirish uchun «Shikoyat qoldirish» bo‘limiga '
+           'yozing.\n'
+           '\n'
+           'Hozirgi ariza tasdiqlanmadi. Rahmat!',
+           '🏪 Уважаемый покупатель!\n'
+           '\n'
+           'При проверке не удалось подтвердить, что покупка оформлена в магазине NEWX.\n'
+           '\n'
+           '📌 Программа кешбэка действует для участвующих в акции товаров магазина NEWX.\n'
+           '\n'
+           '✅ Проверьте продавца в заказе Uzum Market. Если покупка была в NEWX, обратитесь в раздел '
+           '«Оставить жалобу» и приложите данные заказа и отзыва.\n'
+           '\n'
+           'Текущая заявка не одобрена. Спасибо!'),
+ 'duplicate': ('🔁 Takroriy ariza',
+               '🔁 Hurmatli mijoz!\n'
+               '\n'
+               'Tekshiruvga ko‘ra, aynan ushbu sharh bo‘yicha ilgari cashback arizasi yuborilgan yoki '
+               'cashback to‘lab berilgan.\n'
+               '\n'
+               '📌 Bitta sharh uchun cashback faqat bir marta beriladi. Shu sababli takroriy arizani '
+               'tasdiqlay olmaymiz.\n'
+               '\n'
+               'Agar bu boshqa xarid yoki boshqa sharh bo‘lsa, botdagi «Shikoyat qoldirish» bo‘limida '
+               'farqini tushuntirib, tegishli ma’lumotlarni yuboring.\n'
+               '\n'
+               '❌ Hozirgi arizangiz rad etildi. Tushunganingiz uchun rahmat!',
+               '🔁 Уважаемый покупатель!\n'
+               '\n'
+               'Проверка показала, что по этому отзыву заявка уже подавалась либо кешбэк был выплачен.\n'
+               '\n'
+               '📌 За один отзыв кешбэк предоставляется только один раз, поэтому повторную заявку одобрить '
+               'нельзя.\n'
+               '\n'
+               'Если это другая покупка или отдельный отзыв, объясните ситуацию в разделе «Жалоба» и '
+               'приложите необходимые сведения.\n'
+               '\n'
+               '❌ Текущая заявка отклонена. Спасибо!'),
+ 'expired': ('⏰ Ariza muddati o‘tgan',
+             '⏰ Hurmatli mijoz!\n'
+             '\n'
+             'Arizangizni ko‘rib chiqdik. Dasturimiz shartlariga ko‘ra, rasmli sharh e’lon qilingan kundan '
+             'boshlab 3 kun ichida cashback arizasi yuborilishi kerak.\n'
+             '\n'
+             'Tekshiruvga ko‘ra, ariza ushbu muddatdan keyin yuborilgan. Shuning uchun uni tasdiqlay '
+             'olmadik.\n'
+             '\n'
+             'Keyingi xaridlarda sharh e’lon qilingan sanani hisobga olishingizni so‘raymiz. Agar sana '
+             'noto‘g‘ri aniqlangan deb o‘ylasangiz, shikoyat bo‘limi orqali dalil yuborishingiz mumkin.\n'
+             '\n'
+             '💚 Tushunganingiz uchun rahmat!',
+             '⏰ Уважаемый покупатель!\n'
+             '\n'
+             'По правилам программы заявку на кешбэк нужно отправить в течение 3 дней с даты публикации '
+             'отзыва с фотографией.\n'
+             '\n'
+             'Проверка показала, что заявка подана позже установленного срока, поэтому она не одобрена.\n'
+             '\n'
+             'При следующих покупках учитывайте дату публикации. Если считаете, что дата определена неверно, '
+             'отправьте подтверждение через раздел «Жалоба».\n'
+             '\n'
+             '💚 Спасибо за понимание!'),
+ 'rejected': ('❌ Ariza rad etildi',
+              '❗ Hurmatli mijoz!\n'
+              '\n'
+              'NEWX do‘koniga yuborgan cashback arizangiz tekshirildi, biroq quyidagi sabab bilan '
+              'tasdiqlanmadi:\n'
+              '\n'
+              '📌 Sabab: {sabab}\n'
+              '\n'
+              'Agar qarorda xatolik bor deb hisoblasangiz, «Shikoyat qoldirish» bo‘limi orqali bizga '
+              'murojaat qiling. Ma’lumotlarni qayta tekshirishga yordam beramiz.\n'
+              '\n'
+              'Tushunganingiz uchun rahmat!',
+              '❗ Уважаемый покупатель!\n'
+              '\n'
+              'Мы проверили вашу заявку на кешбэк NEWX, но не смогли её одобрить по следующей причине:\n'
+              '\n'
+              '📌 Причина: {sabab}\n'
+              '\n'
+              'Если вы считаете решение ошибочным, обратитесь через раздел «Оставить жалобу» — мы поможем '
+              'повторно проверить информацию.\n'
+              '\n'
+              'Спасибо за понимание!'),
+ 'received': ('📩 Shikoyat qabul qilindi',
+              '📩 Hurmatli mijoz!\n'
+              '\n'
+              'Murojaatingiz muvaffaqiyatli qabul qilindi va tegishli do‘kon mas’uliga yuborildi.\n'
+              '\n'
+              '📋 Murojaat raqami: #{raqam}\n'
+              '📌 Holati: Yangi murojaat\n'
+              '\n'
+              'Masalani ko‘rib chiqamiz. Qo‘shimcha ma’lumot zarur bo‘lsa, shu bot orqali siz bilan '
+              'bog‘lanamiz. Yuzaga kelgan noqulaylik uchun uzr so‘raymiz.\n'
+              '\n'
+              '💚 Sabringiz uchun rahmat!',
+              '📩 Уважаемый покупатель!\n'
+              '\n'
+              'Ваше обращение принято и передано ответственному сотруднику выбранного магазина.\n'
+              '\n'
+              '📋 Номер обращения: #{raqam}\n'
+              '📌 Статус: Новое обращение\n'
+              '\n'
+              'Мы изучим ситуацию. При необходимости запросим дополнительные сведения через этот бот. '
+              'Приносим извинения за неудобства.\n'
+              '\n'
+              '💚 Спасибо за терпение!'),
+ 'processing': ('⏳ Shikoyat ko‘rib chiqilmoqda',
+                '⏳ Hurmatli mijoz!\n'
+                '\n'
+                'Sizning murojaatingiz mas’ul xodimimiz tomonidan ko‘rib chiqilmoqda.\n'
+                '\n'
+                '📋 Murojaat raqami: #{raqam}\n'
+                '\n'
+                'Hozirda holatni tekshirib, mavjud yechimlarni aniqlayapmiz. Zarur bo‘lsa, qo‘shimcha rasm, '
+                'video yoki xarid ma’lumotlarini shu bot orqali so‘raymiz. Natija haqida shu yerda xabar '
+                'beramiz.\n'
+                '\n'
+                '💚 Hamkorligingiz uchun rahmat!',
+                '⏳ Уважаемый покупатель!\n'
+                '\n'
+                'Ваше обращение рассматривается ответственным сотрудником.\n'
+                '\n'
+                '📋 Номер обращения: #{raqam}\n'
+                '\n'
+                'Мы проверяем ситуацию и возможные решения. При необходимости запросим фото, видео или '
+                'информацию о покупке в этом боте. О результате сообщим здесь же.\n'
+                '\n'
+                '💚 Спасибо за сотрудничество!'),
+ 'resolved': ('✅ Shikoyat hal qilindi',
+              '✅ Hurmatli mijoz!\n'
+              '\n'
+              'Sizning murojaatingiz ko‘rib chiqildi va mas’ul xodim tomonidan hal qilingan deb belgilandi.\n'
+              '\n'
+              '📋 Murojaat raqami: #{raqam}\n'
+              '\n'
+              'Iltimos, muammo haqiqatdan ham bartaraf etilganini tekshirib ko‘ring. Agar yordam yetarli '
+              'bo‘lmagan yoki muammo davom etayotgan bo‘lsa, shu bot orqali bizga yozing — masalani qayta '
+              'ko‘rib chiqamiz.\n'
+              '\n'
+              '💚 Fikr-mulohazangiz biz uchun muhim!',
+              '✅ Уважаемый покупатель!\n'
+              '\n'
+              'Ваше обращение рассмотрено и отмечено сотрудником как решённое.\n'
+              '\n'
+              '📋 Номер обращения: #{raqam}\n'
+              '\n'
+              'Проверьте, устранена ли проблема. Если помощь не решила вопрос, напишите нам через этот бот — '
+              'мы вернёмся к рассмотрению.\n'
+              '\n'
+              '💚 Ваше мнение важно для нас!'),
+ 'closed': ('📁 Shikoyat yopildi',
+            '📁 Hurmatli mijoz!\n'
+            '\n'
+            'Sizning murojaatingiz bo‘yicha ko‘rib chiqish yakunlandi.\n'
+            '\n'
+            '📋 Murojaat raqami: #{raqam}\n'
+            '📌 Holati: Yopilgan\n'
+            '\n'
+            'Murojaat jarayonida hamkorlik qilganingiz uchun rahmat. Agar shu masala bo‘yicha yana yordam '
+            'kerak bo‘lsa, bot orqali yozing yoki murojaatni qayta ochish uchun bizga xabar bering.\n'
+            '\n'
+            '💚 Bizni tanlaganingiz uchun rahmat!',
+            '📁 Уважаемый покупатель!\n'
+            '\n'
+            'Рассмотрение вашего обращения завершено.\n'
+            '\n'
+            '📋 Номер обращения: #{raqam}\n'
+            '📌 Статус: Закрыто\n'
+            '\n'
+            'Спасибо за сотрудничество. Если помощь по этому вопросу понадобится снова, напишите нам через '
+            'бот или попросите повторно открыть обращение.\n'
+            '\n'
+            '💚 Спасибо за доверие!'),
+ 'new': ('🔄 Shikoyat qayta ochildi',
+         '🔄 Hurmatli mijoz!\n'
+         '\n'
+         'Murojaatingiz qayta ochildi va mas’ul xodimga yuborildi.\n'
+         '\n'
+         '📋 Murojaat raqami: #{raqam}\n'
+         '📌 Holati: Qayta ko‘rib chiqilmoqda\n'
+         '\n'
+         'Muammo to‘liq hal bo‘lmagani uchun afsusdamiz. Vaziyatni yana o‘rganamiz. Zarur bo‘lsa, qo‘shimcha '
+         'ma’lumotlarni shu bot orqali yuborishingiz mumkin.\n'
+         '\n'
+         '💚 Sabringiz uchun rahmat!',
+         '🔄 Уважаемый покупатель!\n'
+         '\n'
+         'Ваше обращение повторно открыто.\n'
+         '\n'
+         '📋 Номер обращения: #{raqam}\n'
+         '📌 Статус: Повторное рассмотрение\n'
+         '\n'
+         'Нам жаль, что проблема ещё не решена полностью. Мы вновь изучим ситуацию. При необходимости '
+         'отправьте дополнительные сведения в этом боте.\n'
+         '\n'
+         '💚 Спасибо за терпение!'),
+ 'complaint_rejected': ('❌ Shikoyatni yopish',
+                        '❗ Hurmatli mijoz!\n'
+                        '\n'
+                        'NEWX do‘koniga yuborgan #{raqam} raqamli murojaatingiz ko‘rib chiqildi. Hozircha '
+                        'uni qanoatlantirish imkoni bo‘lmadi.\n'
+                        '\n'
+                        'Agar sizda qo‘shimcha foto, video yoki xarid hujjatlari bo‘lsa, botimiz orqali '
+                        'yangi murojaat yuboring. Vaziyatni qayta o‘rganishga tayyormiz.\n'
+                        '\n'
+                        'Tushunganingiz uchun rahmat!',
+                        '❗ Уважаемый покупатель!\n'
+                        '\n'
+                        'Ваше обращение №{raqam} в магазин NEWX рассмотрено. К сожалению, сейчас мы не можем '
+                        'удовлетворить запрос.\n'
+                        '\n'
+                        'Если у вас есть дополнительные фото, видео или сведения о покупке, отправьте новое '
+                        'обращение через бот. Мы готовы повторно изучить ситуацию.\n'
+                        '\n'
+                        'Спасибо за понимание!'),
+ 'cash_received': ('📩 Cashback arizasi qabul qilindi',
+                   '✅ Hurmatli mijoz!\n'
+                   '\n'
+                   'NEWX do‘koniga yuborgan cashback arizangiz #{raqam} qabul qilindi.\n'
+                   '\n'
+                   '📦 Mahsulot: {mahsulot}\n'
+                   '💰 So‘ralgan cashback: {summa} so‘m\n'
+                   '\n'
+                   'Arizangiz tekshiriladi. Natijasi haqida shu bot orqali xabar yuboramiz. Ko‘rib chiqish '
+                   'muddati — 3 kungacha.\n'
+                   '\n'
+                   '💚 Ishonchingiz uchun rahmat!',
+                   '✅ Уважаемый покупатель!\n'
+                   '\n'
+                   'Ваша заявка на кешбэк NEWX №{raqam} получена.\n'
+                   '\n'
+                   '📦 Товар: {mahsulot}\n'
+                   '💰 Запрошенный кешбэк: {summa} сум\n'
+                   '\n'
+                   'Мы проверим заявку и сообщим результат в этом боте. Срок рассмотрения — до 3 дней.\n'
+                   '\n'
+                   '💚 Спасибо за доверие!')}
+COMPLAINT_DEFAULTS = [('👤 Telegram lichkasini so‘rash',
+  'Assalomu alaykum! Murojaatingiz bo‘yicha siz bilan batafsil bog‘lanmoqchimiz. Iltimos, Telegram '
+  'username’ingizni (@username) yuboring. Agar username bo‘lmasa, shu bot orqali javob qaytarishingiz '
+  'mumkin. Telefon raqamingizni yuborishingiz shart emas. Rahmat!',
+  'Здравствуйте! Хотим подробно разобраться с вашим обращением. Пожалуйста, отправьте ваш Telegram username '
+  '(@username). Если его нет, отвечайте прямо в этом боте. Указывать номер телефона необязательно. Спасибо!'),
+ ('🧾 Xarid chekini so‘rash',
+  'Assalomu alaykum! Xaridingizni tekshirish uchun Uzum Market buyurtma raqamini yoki xarid cheki '
+  'skrinshotini yuboring. Skrinshotda buyurtma va mahsulot ko‘rinsa kifoya. Bank karta ma’lumotlari kabi '
+  'shaxsiy ma’lumotlarni yashirishingiz mumkin. Rahmat!',
+  'Здравствуйте! Для проверки покупки отправьте номер заказа Uzum Market либо скриншот чека. Достаточно, '
+  'чтобы были видны заказ и товар. Личные платёжные данные можно скрыть. Спасибо!'),
+ ('📸 Foto yoki video so‘rash',
+  'Assalomu alaykum! Muammoni aniqroq o‘rganishimiz uchun mahsulotdagi nosozlikni ko‘rsatadigan foto yoki '
+  'qisqa video yuboring. Iltimos, mahsulot va muammo aniq ko‘rinsin. Imkon bo‘lsa, muammo qachon yuzaga '
+  'kelishini ham yozing. Rahmat!',
+  'Здравствуйте! Чтобы точнее разобраться в ситуации, пришлите фото или короткое видео неисправности. '
+  'Пожалуйста, покажите сам товар и проблему. По возможности уточните, когда она возникает. Спасибо!'),
+ ('🔄 Qaytarishga rozilik',
+  'Assalomu alaykum! Murojaatingizni ko‘rib chiqdik, mahsulotni qaytarishga rozimiz. Uni Uzum Market '
+  'topshirish punktiga barcha aksessuarlari va mavjud qadoqlari bilan olib boring. Xodimga mahsulotda '
+  'nosozlik borligini ayting. Qaytarish va pulni qaytarish Uzum Market tartibi bo‘yicha amalga oshiriladi. '
+  'Savol bo‘lsa, shu bot orqali yozing.',
+  'Здравствуйте! Мы рассмотрели ваше обращение и согласны принять товар на возврат. Передайте его в пункт '
+  'выдачи Uzum Market со всеми аксессуарами и имеющейся упаковкой. Сообщите сотруднику о неисправности. '
+  'Возврат товара и средств оформляется по правилам Uzum Market. Если возникнут вопросы, напишите в этот '
+  'бот.'),
+ ('🔋 Batareya tez tugayapti',
+  'Assalomu alaykum! Batareya tez tugayotgani haqidagi murojaatingizni oldik. Iltimos, qurilmani to‘liq '
+  'zaryadlab, odatiy foydalanishda qancha vaqtda quvvati kamayishini tekshiring. Zaryadlash boshlangan va '
+  'tugagan vaqtni ham yozib yuboring. Agar muammo davom etsa, holatni aks ettiruvchi rasm yoki video '
+  'yuboring — qo‘shimcha tekshiramiz.',
+  'Здравствуйте! Получили сообщение о быстром разряде батареи. Полностью зарядите устройство и проверьте, '
+  'как быстро уменьшается заряд при обычном использовании. Укажите время зарядки и разрядки. Если проблема '
+  'сохраняется, пришлите фото или видео — мы рассмотрим ситуацию подробнее.'),
+ ('🔌 Mahsulot zaryad olmayapti',
+  'Assalomu alaykum! Zaryadlashdagi muammoni tekshirib ko‘raylik. Iltimos, mos kabel va adapter bilan ulab '
+  'ko‘ring, portda chang yoki shikast yo‘qligini tashqi tomondan tekshiring. Portga metall buyum tiqmang. '
+  'Boshqa mos kabel bilan ham ishlamasa, muammoning qisqa videosini yuboring. Sizga keyingi yechimni '
+  'aytamiz.',
+  'Здравствуйте! Давайте проверим проблему с зарядкой. Попробуйте совместимые кабель и адаптер, осмотрите '
+  'разъём снаружи на загрязнения или повреждения. Не вставляйте металлические предметы в разъём. Если '
+  'зарядка не идёт и с другим совместимым кабелем, отправьте короткое видео — подскажем дальнейшие '
+  'действия.'),
+ ('🎧 Naushnikning bir tomoni ishlamayapti',
+  'Assalomu alaykum! Naushnikning bir tomoni ishlamayotganini tushundik. Iltimos, ikkala naushnikni ham '
+  'g‘ilofida to‘liq zaryadlang, telefondagi Bluetooth ro‘yxatidan qurilmani o‘chirib, qayta ulang. Agar '
+  'muammo saqlansa, qaysi tomoni ishlamayotganini va imkon bo‘lsa qisqa videoni yuboring. Qaytarish '
+  'masalasini ham ko‘rib chiqamiz.',
+  'Здравствуйте! Понимаем, что один наушник не работает. Полностью зарядите оба наушника в кейсе, удалите '
+  'устройство из списка Bluetooth на телефоне и подключите заново. Если это не поможет, уточните, какая '
+  'сторона не работает, и по возможности пришлите короткое видео. Мы также рассмотрим вопрос возврата.'),
+ ('⌚ Soat telefonga ulanmayapti',
+  'Assalomu alaykum! Soat ulanmayotgan bo‘lsa, iltimos, soat va telefonda Bluetooth yoqilganini tekshiring. '
+  'Soat uchun ko‘rsatilgan mos ilova orqali ulanishga harakat qiling; telefonning oddiy Bluetooth menyusidan '
+  'ulash har doim ham yetarli bo‘lmaydi. Soat modeli, telefon modeli va ekranda chiqqan xatoni yuboring. '
+  'Shunga qarab aniq yordam beramiz.',
+  'Здравствуйте! Если часы не подключаются, проверьте Bluetooth на часах и телефоне. Попробуйте подключение '
+  'через приложение, предусмотренное для модели часов: обычного меню Bluetooth может быть недостаточно. '
+  'Укажите модель часов, телефона и ошибку на экране — подскажем точные шаги.'),
+ ('📦 Noto‘g‘ri mahsulot kelgan',
+  'Assalomu alaykum! Buyurtmangizda noto‘g‘ri mahsulot kelgani uchun uzr so‘raymiz. Iltimos, buyurtma '
+  'raqamini, kelgan mahsulot rasmini va qadoqdagi yorliq rasmini yuboring. Ma’lumotlarni tekshirib, Uzum '
+  'Market orqali almashtirish yoki qaytarishning mavjud tartibini tushuntiramiz.',
+  'Здравствуйте! Приносим извинения за неверно доставленный товар. Отправьте номер заказа, фото полученного '
+  'товара и этикетки на упаковке. Мы проверим информацию и подскажем доступный порядок возврата или обмена '
+  'через Uzum Market.'),
+ ('🧩 To‘plam to‘liq emas',
+  'Assalomu alaykum! To‘plamdagi yetishmayotgan qism haqida xabar berganingiz uchun rahmat. Iltimos, quti '
+  'ichidagi barcha buyumlarni bir joyga qo‘yib suratga oling va aynan qaysi element yetishmayotganini '
+  'yozing. Buyurtma raqamini ham yuborsangiz, komplektatsiyani tekshirishimiz osonlashadi.',
+  'Здравствуйте! Спасибо, что сообщили о неполном комплекте. Сфотографируйте все предметы из коробки вместе '
+  'и уточните, какого именно элемента не хватает. По возможности добавьте номер заказа — это поможет нам '
+  'проверить комплектацию.'),
+ ('💔 Mahsulot shikastlangan',
+  'Assalomu alaykum! Mahsulot shikastlangan holda kelgani uchun afsusdamiz. Iltimos, shikastlangan joyning '
+  'aniq rasmini, mahsulotning umumiy ko‘rinishini va qadoq rasmini yuboring. Tekshiruvdan keyin Uzum Market '
+  'orqali qaytarish tartibini tushuntirib beramiz.',
+  'Здравствуйте! Нам жаль, что товар оказался повреждён. Пожалуйста, отправьте чёткое фото повреждения, '
+  'общее фото товара и упаковки. После проверки объясним порядок возврата через Uzum Market.'),
+ ('🙏 Noqulaylik uchun uzr',
+  'Assalomu alaykum! Yuzaga kelgan noqulaylik uchun uzr so‘raymiz. Murojaatingizni e’tiborsiz qoldirmaymiz: '
+  'holatni tekshirib, mavjud yechimlar haqida aynan shu bot orqali ma’lumot beramiz. Sabr-toqatingiz va '
+  'tushunishingiz uchun rahmat.',
+  'Здравствуйте! Приносим извинения за доставленные неудобства. Мы внимательно рассмотрим ваше обращение и '
+  'сообщим о возможных решениях прямо в этом боте. Спасибо за терпение и понимание.'),
+ ('✅ Muammo hal bo‘lganini so‘rash',
+  'Assalomu alaykum! Oldingi murojaatingiz bo‘yicha berilgan tavsiyalar yordam berdimi? Iltimos, muammo '
+  'to‘liq hal bo‘lganini yoki hali ham saqlanayotganini yozing. Agar muammo davom etsa, sizga yordam '
+  'berishni davom ettiramiz.',
+  'Здравствуйте! Помогли ли рекомендации по вашему обращению? Пожалуйста, сообщите, решена ли проблема '
+  'полностью или сохраняется. Если проблема осталась, мы продолжим помогать вам.')]
+AUTO_CODES = {k:v[0] for k,v in AUTO_DEFAULTS.items()}
+
+
+def init_newx_extensions():
+    conn=db(); cur=conn.cursor()
+    cur.execute("""CREATE TABLE IF NOT EXISTS newx_templates (
+       id BIGSERIAL PRIMARY KEY, code TEXT UNIQUE, scope TEXT NOT NULL,
+       title TEXT NOT NULL, uz TEXT NOT NULL, ru TEXT NOT NULL,
+       active INTEGER NOT NULL DEFAULT 1)""")
+    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='cashback_requests'")
+    columns={x[0] for x in cur.fetchall()}
+    if 'paid_at' not in columns:
+        cur.execute("ALTER TABLE cashback_requests ADD COLUMN paid_at TEXT")
+    for code, (title, uz, ru) in AUTO_DEFAULTS.items():
+        cur.execute("INSERT INTO newx_templates(code,scope,title,uz,ru) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",(code,'auto',title,uz,ru))
+    for i,(title,uz,ru) in enumerate(COMPLAINT_DEFAULTS):
+        cur.execute("INSERT INTO newx_templates(code,scope,title,uz,ru) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",('complaint_default_'+str(i),'complaint',title,uz,ru))
+    # NEWX mahsulotlari doimiy bazada: mavjud mahsulotlar ilk startda kiritiladi.
+    cur.execute("""CREATE TABLE IF NOT EXISTS newx_products (
+      product_key TEXT PRIMARY KEY, name_uz TEXT NOT NULL, name_ru TEXT NOT NULL,
+      options_json TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)""")
+    for key, product in PRODUCTS.items():
+        cur.execute("INSERT INTO newx_products(product_key,name_uz,name_ru,options_json,active) VALUES(?,?,?,?,1) ON CONFLICT DO NOTHING",
+                    (key,product['uz'],product['ru'],json.dumps(product['options'],ensure_ascii=False)))
+    conn.commit();conn.close()
+    reload_newx_products()
+
+
+def reload_newx_products():
+    conn=db();rows=conn.execute('SELECT product_key,name_uz,name_ru,options_json,active FROM newx_products').fetchall();conn.close()
+    PRODUCTS.clear()
+    for key,uz,ru,option_text,active in rows:
+        try:options=json.loads(option_text)
+        except (TypeError,ValueError):options={}
+        PRODUCTS[key]={'uz':uz,'ru':ru,'options':options,'active':bool(active)}
+
+
+def update_newx_product(key, field, value):
+    fields={'uz':'name_uz','ru':'name_ru','active':'active','options':'options_json'}
+    if field not in fields:raise ValueError('Maydon noto‘g‘ri')
+    if field=='options':value=json.dumps(value,ensure_ascii=False)
+    conn=db();conn.execute(f'UPDATE newx_products SET {fields[field]}=? WHERE product_key=?',(value,key));conn.commit();conn.close()
+    reload_newx_products()
+
+
+def add_newx_product(uz,ru,options):
+    key='custom_'+uuid.uuid4().hex[:12]
+    conn=db();conn.execute('INSERT INTO newx_products(product_key,name_uz,name_ru,options_json,active) VALUES(?,?,?,?,1)',
+                          (key,uz,ru,json.dumps(options,ensure_ascii=False)))
+    conn.commit();conn.close();reload_newx_products();return key
+
+
+def templates_for(scope):
+    conn=db();cur=conn.execute('SELECT * FROM newx_templates WHERE scope=? AND active=1 ORDER BY id',(scope,))
+    names=[c.name for c in cur.description];rows=cur.fetchall()
+    conn.close();return [dict(zip(names,x)) for x in rows]
+
+
+def find_template(tid=None,code=None):
+    conn=db();cur=conn.execute('SELECT * FROM newx_templates WHERE '+('id=?' if tid is not None else 'code=?'),(tid if tid is not None else code,))
+    names=[c.name for c in cur.description];row=cur.fetchone()
+    conn.close();return dict(zip(names,row)) if row else None
+
+
+def template_save(tid,field,value):
+    if field not in {'title','uz','ru','active'}:raise ValueError(field)
+    conn=db();conn.execute(f'UPDATE newx_templates SET {field}=? WHERE id=?',(value,tid));conn.commit();conn.close()
+
+
+def template_create(title,uz,ru,scope='complaint'):
+    conn=db();cur=conn.execute('INSERT INTO newx_templates(scope,title,uz,ru) VALUES(?,?,?,?) RETURNING id',(scope,title,uz,ru));i=cur.fetchone()[0];conn.commit();conn.close();return i
+
+
+def render_notice(code,lang,item,reason=''):
+    row=find_template(code=code)
+    if not row:return ''
+    raw=row.get('ru' if lang=='ru' else 'uz','')
+    fields={
+       'raqam':item.get('request_id') or item.get('complaint_id') or '—',
+       'mahsulot':item.get('product_name') or '—',
+       'dokon':'NEWX',
+       'summa':f"{int(item.get('amount') or item.get('requested_amount') or 0):,}".replace(',', ' '),
+       'sana':str(item.get('paid_at') or now_text())[:16],
+       'karta':('•••• '+str(item.get('card_number') or '')[-4:]) if item.get('card_number') else '—',
+       'sabab':reason or '—'
+    }
+    return re.sub(r'\{(raqam|mahsulot|dokon|summa|sana|karta|sabab)\}',lambda m:str(fields[m.group(1)]),raw)
+
+
+# =========================
+# NEWX — mahsulotlarni kodsiz boshqarish
+# =========================
+class ProductManageState(StatesGroup):
+    new_uz=State()
+    new_ru=State()
+    new_amounts=State()
+    edit_text=State()
+    edit_amount=State()
+
+
+def product_tiers_summary(options):
+    labels={'photo_text':'📸 Rasmli + matnli','text_only':'📝 Matnli','stars_only':'⭐ Faqat baho'}
+    return '\n'.join(f"{labels.get(key,key)}: {money(amount)}" for key,amount in options.items()) or 'Cashback turi kiritilmagan'
+
+
+def product_manage_menu():
+    choices=[('➕ Yangi mahsulot qo‘shish','np:new')]
+    for key,product in PRODUCTS.items():
+        status='' if product.get('active',True) else '⏸ '
+        choices.append((status+product['uz'][:45],f'np:item:{key}'))
+    return inline_choices(choices)
+
+
+@dp.message(F.text=='📦 Mahsulotlar (NEWX)')
+@dp.message(Command('mahsulotlar'))
+async def np_admin_home(m:Message):
+    if m.from_user.id!=ADMIN_ID:return
+    await m.answer('📦 NEWX mahsulotlari. Qo‘shish yoki tahrirlash uchun tanlang:',reply_markup=product_manage_menu())
+
+
+@dp.callback_query(F.data=='np:home')
+async def np_admin_back(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer('Ruxsat yo‘q',show_alert=True)
+    await c.message.answer('📦 Mahsulotlar:',reply_markup=product_manage_menu());await c.answer()
+
+
+@dp.callback_query(F.data.startswith('np:item:'))
+async def np_admin_item(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer('Ruxsat yo‘q',show_alert=True)
+    key=c.data.split(':',2)[-1];p=PRODUCTS.get(key)
+    if not p:return await c.answer('Mahsulot topilmadi',show_alert=True)
+    lines=[f"📦 {p['uz']}",f"🇷🇺 {p['ru']}",f"Holati: {'Faol' if p.get('active',True) else 'Yashirilgan'}",'',product_tiers_summary(p['options'])]
+    options=[('✏️ O‘zbekcha nom','np:edit:'+key+':uz'),('🇷🇺 Ruscha nom','np:edit:'+key+':ru'),('💰 Cashback turlari va summalari','np:tiers:'+key),
+             ('⏸ Yashirish' if p.get('active',True) else '▶️ Faollashtirish','np:toggle:'+key),('⬅️ Ro‘yxat','np:home')]
+    await c.message.answer('\n'.join(lines),reply_markup=inline_choices(options));await c.answer()
+
+
+@dp.callback_query(F.data=='np:new')
+async def np_start_new(c:CallbackQuery,state:FSMContext):
+    if c.from_user.id!=ADMIN_ID:return await c.answer('Ruxsat yo‘q',show_alert=True)
+    await state.clear();await state.set_state(ProductManageState.new_uz)
+    await c.message.answer('➕ Yangi mahsulotning O‘ZBEKCHA nomini yuboring. /cancel — bekor qilish');await c.answer()
+
+
+@dp.message(ProductManageState.new_uz)
+async def np_new_uz(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    if not m.text or not m.text.strip():return await m.answer('Nomni matn shaklida yuboring.')
+    await state.update_data(np_uz=m.text.strip()[:160]);await state.set_state(ProductManageState.new_ru)
+    await m.answer('🇷🇺 Endi mahsulotning RUSCHA nomini yuboring:')
+
+
+@dp.message(ProductManageState.new_ru)
+async def np_new_ru(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    if not m.text or not m.text.strip():return await m.answer('Nomni matn shaklida yuboring.')
+    await state.update_data(np_ru=m.text.strip()[:160]);await state.set_state(ProductManageState.new_amounts)
+    await m.answer('💰 Cashback summalarini kiriting. Har bir turi uchun bitta summa, yo‘q turga 0 yozing.\n\n'
+                   'Tartib: rasmli+matnli, matnli, faqat baho\nMasalan: 10000,7000,5000\n'
+                   'Faqat rasmli uchun: 10000,0,0\n\nSumma faqat butun son bo‘lsin.')
+
+
+@dp.message(ProductManageState.new_amounts)
+async def np_new_amounts(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    nums=[x.strip().replace(' ','') for x in (m.text or '').split(',')]
+    if len(nums)!=3 or any(not x.isdecimal() for x in nums):return await m.answer('3 ta summani vergul bilan yozing. Masalan: 10000,7000,5000')
+    v=[int(x) for x in nums]
+    if not any(0<x<=10000000 for x in v) or any(x>10000000 for x in v):return await m.answer('Hech bo‘lmaganda bitta ijobiy summa kiriting (maks. 10 000 000).')
+    opts={key:amt for key,amt in zip(('photo_text','text_only','stars_only'),v) if amt>0}
+    d=await state.get_data();key=add_newx_product(d['np_uz'],d['np_ru'],opts);await state.clear()
+    await m.answer('✅ Mahsulot qo‘shildi!\n'+d['np_uz']+'\n'+product_tiers_summary(opts),reply_markup=admin_main_keyboard())
+
+
+@dp.callback_query(F.data.startswith('np:edit:'))
+async def np_edit_name(c:CallbackQuery,state:FSMContext):
+    if c.from_user.id!=ADMIN_ID:return await c.answer('Ruxsat yo‘q',show_alert=True)
+    _,_,key,field=c.data.split(':',3)
+    if key not in PRODUCTS or field not in ('uz','ru'):return await c.answer('Mahsulot topilmadi',show_alert=True)
+    await state.clear();await state.update_data(np_key=key,np_field=field)
+    await state.set_state(ProductManageState.edit_text)
+    await c.message.answer('✏️ Yangi '+('O‘ZBEKCHA' if field=='uz' else 'RUSCHA')+' nomni yuboring:');await c.answer()
+
+
+@dp.message(ProductManageState.edit_text)
+async def np_save_name(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    if not m.text or not m.text.strip():return await m.answer('Nomni yozing.')
+    d=await state.get_data();update_newx_product(d['np_key'],d['np_field'],m.text.strip()[:160]);await state.clear()
+    await m.answer('✅ Mahsulot nomi o‘zgartirildi.',reply_markup=admin_main_keyboard())
+
+
+@dp.callback_query(F.data.startswith('np:tiers:'))
+async def np_tiers(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer('Ruxsat yo‘q',show_alert=True)
+    key=c.data.split(':',2)[-1];p=PRODUCTS.get(key)
+    if not p:return await c.answer('Mahsulot topilmadi',show_alert=True)
+    names={'photo_text':'📸 Rasmli + matnli','text_only':'📝 Matnli','stars_only':'⭐ Faqat baho'}
+    opts=[(f"{label}: {money(p['options'][tier]) if tier in p['options'] else 'mavjud emas'}",f'np:amount:{key}:{tier}') for tier,label in names.items()]
+    opts.append(('⬅️ Mahsulot','np:item:'+key))
+    await c.message.answer('💰 O‘zgartirish yoki yangi cashback turi qo‘shish uchun turini tanlang.\n'
+                           'Turini o‘chirish uchun summa sifatida 0 kiriting.',reply_markup=inline_choices(opts));await c.answer()
+
+
+@dp.callback_query(F.data.startswith('np:amount:'))
+async def np_amount(c:CallbackQuery,state:FSMContext):
+    if c.from_user.id!=ADMIN_ID:return await c.answer('Ruxsat yo‘q',show_alert=True)
+    _,_,key,tier=c.data.split(':',3)
+    if key not in PRODUCTS or tier not in ('photo_text','text_only','stars_only'):return await c.answer('Mahsulot topilmadi',show_alert=True)
+    await state.clear();await state.update_data(np_key=key,np_tier=tier)
+    await state.set_state(ProductManageState.edit_amount)
+    await c.message.answer('💰 Yangi cashback summasini so‘mda yozing (masalan, 7000).\n0 — bu cashback turini o‘chiradi.');await c.answer()
+
+
+@dp.message(ProductManageState.edit_amount)
+async def np_save_amount(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    v=(m.text or '').strip().replace(' ','')
+    if not v.isdecimal() or int(v)>10000000:return await m.answer('0 dan 10 000 000 gacha butun son kiriting.')
+    data=await state.get_data();key=data['np_key'];tier=data['np_tier'];opts=dict(PRODUCTS[key]['options']);amount=int(v)
+    if amount:opts[tier]=amount
+    else:opts.pop(tier,None)
+    if not opts:return await m.answer('Mahsulotda kamida bitta cashback turi qolishi kerak. Boshqa summani yozing.')
+    update_newx_product(key,'options',opts);await state.clear()
+    await m.answer('✅ Cashback summasi saqlandi. Eski arizalardagi summalar o‘zgarmaydi.',reply_markup=admin_main_keyboard())
+
+
+@dp.callback_query(F.data.startswith('np:toggle:'))
+async def np_toggle(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer('Ruxsat yo‘q',show_alert=True)
+    key=c.data.split(':',2)[-1];p=PRODUCTS.get(key)
+    if not p:return await c.answer('Mahsulot topilmadi',show_alert=True)
+    new=int(not p.get('active',True));update_newx_product(key,'active',new)
+    await c.message.answer('✅ Mahsulot '+('faollashtirildi.' if new else 'mijoz menyusidan yashirildi.')+' Eski arizalar saqlanadi.',reply_markup=product_manage_menu());await c.answer()
+
+
+class TemplateManageState(StatesGroup):
+    title=State();uz=State();ru=State();edit=State();reject_reason=State()
+
+
+def admin_main_keyboard():
+    return ReplyKeyboardMarkup(keyboard=[
+      [KeyboardButton(text='📋 Shablonlarni boshqarish')],
+      [KeyboardButton(text='📊 Hisobot'),KeyboardButton(text='💳 To‘langanlar hisoboti')],
+      [KeyboardButton(text='⚙️ Hisobot sozlamalari')],
+      [KeyboardButton(text='📦 Mahsulotlar (NEWX)')],
+    ],resize_keyboard=True)
+
+
+def inline_choices(items):
+    k=InlineKeyboardBuilder()
+    for text,data in items:k.button(text=text,callback_data=data)
+    k.adjust(1);return k.as_markup()
+
+
+@dp.message(Command('cancel'))
+async def newx_cancel(message:Message,state:FSMContext):
+    if message.from_user.id!=ADMIN_ID:return
+    await state.clear();await message.answer('Bekor qilindi.',reply_markup=admin_main_keyboard())
+
+@dp.message(F.text=='📋 Shablonlarni boshqarish')
+@dp.message(Command('shablon'))
+async def newx_templates_main(message:Message):
+    if message.from_user.id!=ADMIN_ID:return
+    await message.answer('📋 Shablonlar bo‘limi. Qaysi turini boshqaramiz?',reply_markup=inline_choices([
+       ('💰 Cashback va avtomatik javoblar','nt:scope:auto'),
+       ('📩 Shikoyat shablonlari','nt:scope:complaint'),
+       ('➕ Yangi shikoyat shabloni','nt:new')]))
+
+@dp.callback_query(F.data.startswith('nt:scope:'))
+async def newx_tpl_scope(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer('Ruxsat yo‘q',show_alert=True)
+    scope=c.data.split(':')[-1];rows=templates_for(scope)
+    buttons=[(x['title'][:53],f"nt:item:{x['id']}") for x in rows]
+    if scope=='complaint':buttons.append(('➕ Yangi shablon','nt:new'))
+    buttons.append(('⬅️ Orqaga','nt:home'))
+    await c.message.answer('📋 Tahrirlash uchun shablonni tanlang:',reply_markup=inline_choices(buttons));await c.answer()
+
+@dp.callback_query(F.data=='nt:home')
+async def newx_tpl_home(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    await c.message.answer('Shablonlar:',reply_markup=inline_choices([('💰 Avtomatik','nt:scope:auto'),('📩 Shikoyat','nt:scope:complaint'),('➕ Yangi','nt:new')]));await c.answer()
+
+@dp.callback_query(F.data.startswith('nt:item:'))
+async def newx_tpl_item(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    t=find_template(tid=int(c.data.split(':')[-1]))
+    if not t:return await c.answer('Shablon topilmadi',show_alert=True)
+    preview=f"📋 {t['title']}\n\n🇺🇿 {t['uz']}\n\n🇷🇺 {t['ru']}"
+    buttons=[('✏️ Nomi','nt:edit:'+str(t['id'])+':title'),('🇺🇿 O‘zbekcha matn','nt:edit:'+str(t['id'])+':uz'),('🇷🇺 Ruscha matn','nt:edit:'+str(t['id'])+':ru')]
+    if t['scope']=='complaint':buttons.append(('🗑 O‘chirish','nt:delask:'+str(t['id'])))
+    buttons.append(('⬅️ Ro‘yxat','nt:scope:'+t['scope']))
+    await c.message.answer(preview[:4000],reply_markup=inline_choices(buttons));await c.answer()
+
+@dp.callback_query(F.data.startswith('nt:edit:'))
+async def newx_tpl_edit(c:CallbackQuery,state:FSMContext):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    _,_,tid,field=c.data.split(':');t=find_template(tid=int(tid))
+    if not t or field not in ('title','uz','ru'):return await c.answer('Noto‘g‘ri tanlov',show_alert=True)
+    await state.update_data(nt_id=int(tid),nt_field=field)
+    await state.set_state(TemplateManageState.edit)
+    await c.message.answer('✏️ Yangi matnni yuboring. Bekor qilish: /cancel');await c.answer()
+
+@dp.message(TemplateManageState.edit)
+async def newx_tpl_edit_save(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    if not m.text or not m.text.strip():return await m.answer('Matn kiriting.')
+    d=await state.get_data();template_save(d['nt_id'],d['nt_field'],m.text.strip());await state.clear()
+    await m.answer('✅ Shablon bazaga saqlandi. Endi mijozlarga yangi matn yuboriladi.',reply_markup=admin_main_keyboard())
+
+@dp.callback_query(F.data=='nt:new')
+async def newx_tpl_new(c:CallbackQuery,state:FSMContext):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    await state.set_state(TemplateManageState.title)
+    await c.message.answer('➕ Shablon nomini o‘zbekcha yozing:');await c.answer()
+
+@dp.message(TemplateManageState.title)
+async def newx_tpl_title(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    if not m.text:return await m.answer('Nom yozing.')
+    await state.update_data(nt_title=m.text.strip());await state.set_state(TemplateManageState.uz)
+    await m.answer('🇺🇿 Shablonning O‘ZBEKCHA to‘liq matnini yuboring:')
+
+@dp.message(TemplateManageState.uz)
+async def newx_tpl_uz(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    if not m.text:return await m.answer('Matn yuboring.')
+    await state.update_data(nt_uz=m.text.strip());await state.set_state(TemplateManageState.ru)
+    await m.answer('🇷🇺 Shablonning RUSCHA to‘liq matnini yuboring:')
+
+@dp.message(TemplateManageState.ru)
+async def newx_tpl_ru(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    if not m.text:return await m.answer('Matn yuboring.')
+    d=await state.get_data();i=template_create(d['nt_title'],d['nt_uz'],m.text.strip());await state.clear()
+    await m.answer(f'✅ Yangi shablon #{i} saqlandi.',reply_markup=admin_main_keyboard())
+
+@dp.callback_query(F.data.startswith('nt:delask:'))
+async def newx_tpl_delask(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    i=int(c.data.split(':')[-1]);await c.message.answer('Rostdan ham shablonni o‘chirasizmi?',reply_markup=inline_choices([('✅ Ha','nt:delete:'+str(i)),('❌ Yo‘q','nt:item:'+str(i))]));await c.answer()
+
+@dp.callback_query(F.data.startswith('nt:delete:'))
+async def newx_tpl_delete(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    i=int(c.data.split(':')[-1]);t=find_template(tid=i)
+    if not t or t['scope']!='complaint':return await c.answer('O‘chirib bo‘lmaydi',show_alert=True)
+    template_save(i,'active',0);await c.message.answer('✅ Shablon yashirildi. Eski xabarlar saqlanadi.');await c.answer()
+
+
+# Mijozga shikoyat shablonini avtomatik tilida yuborish
+@dp.callback_query(F.data.startswith('nx:choose:'))
+async def newx_choose_customer_template(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    i=c.data.split(':')[-1];rows=templates_for('complaint')
+    await c.message.answer('📋 Shablon tanlang:',reply_markup=inline_choices([(r['title'][:50],f"nx:preview:{i}:{r['id']}") for r in rows]));await c.answer()
+
+@dp.callback_query(F.data.startswith('nx:preview:'))
+async def newx_preview_customer_template(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    _,_,cid,tid=c.data.split(':');item=get_complaint(cid);tpl=find_template(tid=int(tid))
+    if not item or not tpl:return await c.answer('Ma’lumot topilmadi',show_alert=True)
+    body=tpl['ru' if item['language']=='ru' else 'uz']
+    await c.message.answer('Mijoz tili: '+item['language']+'\n\n'+body[:3500],reply_markup=inline_choices([('✅ Yuborish',f'nx:send:{cid}:{tid}'),('⬅️ Boshqasi',f'nx:choose:{cid}')]));await c.answer()
+
+@dp.callback_query(F.data.startswith('nx:send:'))
+async def newx_send_customer_template(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    _,_,cid,tid=c.data.split(':');item=get_complaint(cid);tpl=find_template(tid=int(tid))
+    if not item or not tpl:return await c.answer('Ma’lumot topilmadi',show_alert=True)
+    lang=item['language'];body=tpl['ru' if lang=='ru' else 'uz']
+    try:await bot.send_message(item['telegram_id'],('✉️ Ответ NEWX по обращению:\n\n' if lang=='ru' else '✉️ NEWX murojaatingiz bo‘yicha javob:\n\n')+body,reply_markup=main_menu(lang))
+    except Exception as e:return await c.answer('Yuborishda xatolik: '+str(e)[:70],show_alert=True)
+    update_complaint_status(cid,'answered',body)
+    await c.message.answer('✅ Mijozga '+lang+' tilida yuborildi.');await c.answer()
+
+
+# Kunlik avtomatik hisobot sozlamasi PostgreSQL'da saqlanadi.
+# Boshlang'ich holat: O'CHIQ (admin xohlasa yoqadi).
+def init_report_settings():
+    conn = db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""CREATE TABLE IF NOT EXISTS newx_bot_settings (
+            setting_key TEXT PRIMARY KEY,
+            setting_value TEXT NOT NULL
+        )""")
+        cur.execute("""INSERT INTO newx_bot_settings(setting_key, setting_value)
+                       VALUES ('daily_auto_report', 'off')
+                       ON CONFLICT (setting_key) DO NOTHING""")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def is_daily_report_enabled():
+    conn = db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT setting_value FROM newx_bot_settings WHERE setting_key=?", ('daily_auto_report',))
+        value = cur.fetchone()
+        return bool(value and value[0] == 'on')
+    finally:
+        conn.close()
+
+
+def set_daily_report_enabled(enabled: bool):
+    conn = db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO newx_bot_settings(setting_key, setting_value)
+                       VALUES (?, ?)
+                       ON CONFLICT (setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value""",
+                    ('daily_auto_report', 'on' if enabled else 'off'))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def report_settings_keyboard():
+    state = is_daily_report_enabled()
+    return inline_choices([
+        ('🔴 Kunlik avtomatik hisobot: O‘CHIQ' if not state else '🟢 Kunlik avtomatik hisobot: YOQIQ', 'nrs:toggle'),
+        ('⬅️ Admin paneli', 'nrs:back')
+    ])
+
+
+@dp.message(F.text=='⚙️ Hisobot sozlamalari')
+@dp.message(Command('hisobot_sozlamalari'))
+async def newx_report_settings(m: Message):
+    if m.from_user.id != ADMIN_ID:
+        return
+    await m.answer('⚙️ Hisobot sozlamalari\n\n'
+                   'Kunlik hisobot har kuni soat 20:00 da yuboriladi, faqat YOQIQ bo‘lsa.\n'
+                   'Oylik avtomatik hisobot har oyning 1-sanasida yuboriladi.\n'
+                   'Qo‘lda hisobot olish doim ishlaydi.',
+                   reply_markup=report_settings_keyboard())
+
+
+@dp.callback_query(F.data=='nrs:toggle')
+async def newx_toggle_daily_report(c: CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        return await c.answer('Ruxsat yo‘q', show_alert=True)
+    enabled = not is_daily_report_enabled()
+    set_daily_report_enabled(enabled)
+    await c.message.edit_reply_markup(reply_markup=report_settings_keyboard())
+    await c.answer('✅ Kunlik avtomatik hisobot ' + ('yoqildi' if enabled else 'o‘chirildi'), show_alert=True)
+
+
+@dp.callback_query(F.data=='nrs:back')
+async def newx_report_settings_back(c: CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        return await c.answer('Ruxsat yo‘q', show_alert=True)
+    await c.message.answer('⚙️ NEWX admin paneli', reply_markup=admin_main_keyboard())
+    await c.answer()
+
+
+@dp.message(F.text=='📊 Hisobot')
+async def newx_quick_report(m:Message):
+    if m.from_user.id!=ADMIN_ID:return
+    await m.answer(format_report(get_report_stats()),reply_markup=admin_main_keyboard())
+
+@dp.message(F.text=='💳 To‘langanlar hisoboti')
+async def newx_paid_menu(m:Message):
+    if m.from_user.id!=ADMIN_ID:return
+    await m.answer('💳 Qaysi davr uchun faqat TO‘LANGAN cashback summalarini ko‘ramiz?',reply_markup=inline_choices([('Bugun','nr:today'),('Shu oy','nr:month'),('O‘tgan oy','nr:prev'),('Barcha davr','nr:all')]))
+
+def paid_report(period):
+    nowdt=datetime.now(UZ_TZ);a=b=None
+    if period=='today': a=nowdt.strftime('%Y-%m-%d'); b=a
+    elif period=='month': a=nowdt.replace(day=1).strftime('%Y-%m-%d');b=nowdt.strftime('%Y-%m-%d')
+    elif period=='prev':
+        first=nowdt.replace(day=1);last=first-timedelta(days=1)
+        a=last.replace(day=1).strftime('%Y-%m-%d');b=last.strftime('%Y-%m-%d')
+    conn=db();cur=conn.cursor()
+    if a:cur.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM cashback_requests WHERE status='paid' AND LEFT(COALESCE(paid_at,updated_at), 10) BETWEEN ? AND ?",(a,b))
+    else:cur.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM cashback_requests WHERE status='paid'")
+    n,v=cur.fetchone();conn.close()
+    return f'📊 NEWX — to‘langan cashback\n📅 Davr: {a+" — "+b if a else "Barcha davr"}\n✅ To‘langan arizalar: {n} ta\n💳 Jami: {money(v)}'
+
+@dp.callback_query(F.data.startswith('nr:'))
+async def newx_paid_report(c:CallbackQuery):
+    if c.from_user.id!=ADMIN_ID:return await c.answer()
+    await c.message.answer(paid_report(c.data.split(':')[-1]));await c.answer()
+
+async def newx_monthly_paid_report():
+    if ADMIN_ID:await bot.send_message(ADMIN_ID,paid_report('prev'))
+
 # =========================
 # KEYBOARDS
 # =========================
@@ -752,7 +1751,7 @@ def cashback_paid_keyboard(request_id):
 def complaint_admin_keyboard(complaint_id):
     kb = InlineKeyboardBuilder()
     kb.button(text="✉️ Javob yozish", callback_data=f"complaint_reply:{complaint_id}")
-    kb.button(text="📋 Shablon javoblar", callback_data=f"complaint_templates:{complaint_id}")
+    kb.button(text="📋 Shablon javoblar", callback_data=f"nx:choose:{complaint_id}")
     kb.button(text="✅ Ko'rib chiqildi", callback_data=f"complaint_done:{complaint_id}")
     kb.button(text="❌ Rad etish", callback_data=f"complaint_reject:{complaint_id}")
     kb.adjust(1)
@@ -760,11 +1759,7 @@ def complaint_admin_keyboard(complaint_id):
 
 
 def template_list_keyboard(complaint_id):
-    kb = InlineKeyboardBuilder()
-    for key, item in ADMIN_TEMPLATES.items():
-        kb.button(text=item["title_uz"], callback_data=f"tpl_choose:{complaint_id}:{key}")
-    kb.adjust(1)
-    return kb.as_markup()
+    return inline_choices([(r['title'][:48],f"nx:preview:{complaint_id}:{r['id']}") for r in templates_for('complaint')])
 
 
 def template_lang_keyboard(complaint_id, template_key, preferred_lang="uz"):
@@ -783,7 +1778,7 @@ def send_template_keyboard(complaint_id):
     kb = InlineKeyboardBuilder()
     kb.button(text="✅ Yuborish", callback_data=f"tpl_send:{complaint_id}")
     kb.button(text="✏️ O'zgartirish", callback_data=f"tpl_edit:{complaint_id}")
-    kb.button(text="⬅️ Orqaga", callback_data=f"complaint_templates:{complaint_id}")
+    kb.button(text="⬅️ Orqaga", callback_data=f"nx:choose:{complaint_id}")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -906,6 +1901,7 @@ def money(amount):
 def products_keyboard(lang="uz"):
     kb = InlineKeyboardBuilder()
     for key, product in PRODUCTS.items():
+        if not product.get("active",True): continue
         kb.button(text=product[lang], callback_data=f"cash_product:{key}")
     kb.adjust(1)
     return kb.as_markup()
@@ -952,9 +1948,8 @@ def review_type_keyboard(product_key, lang):
 
 def get_cashback_request_new(request_id):
     conn = db(); cur = conn.cursor()
-    cur.execute("PRAGMA table_info(cashback_requests)")
-    cols = [r[1] for r in cur.fetchall()]
     cur.execute("SELECT * FROM cashback_requests WHERE request_id = ?", (request_id,))
+    cols = [c.name for c in cur.description]
     row = cur.fetchone(); conn.close()
     return dict(zip(cols, row)) if row else None
 
@@ -991,9 +1986,12 @@ def admin_cashback_caption(item):
 
 def cashback_admin_keyboard_new(item):
     kb = InlineKeyboardBuilder()
-    amounts = sorted(set(PRODUCTS[item["product_key"]]["options"].values()), reverse=True)
+    amounts = sorted(set(PRODUCTS.get(item['product_key'],{}).get('options',{}).values()) | {item.get('requested_amount') or 0}, reverse=True)
+    amounts = [a for a in amounts if a>0]
     for amount in amounts:
         kb.button(text=f"✅ {money(amount)}", callback_data=f"cash_approve:{item['request_id']}:{amount}")
+    if item.get('review_type') == 'photo_text':
+        kb.button(text="📷 Rasmli sharh yo‘q", callback_data=f"cash_close:{item['request_id']}:no_photo")
     kb.button(text="🛍 Do'konga tegishli emas", callback_data=f"cash_close:{item['request_id']}:wrong_shop")
     kb.button(text="⏳ Publikatsiyadan keyin yuboring", callback_data=f"cash_close:{item['request_id']}:not_published")
     kb.button(text="📸 Skrinshot noto'g'ri", callback_data=f"cash_close:{item['request_id']}:bad_screenshot")
@@ -1039,6 +2037,8 @@ async def cash_products(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("cash_product:"))
 async def cash_product(callback: CallbackQuery, state: FSMContext):
     key = callback.data.split(":")[1]; lang = get_user_language(callback.from_user.id)
+    if key not in PRODUCTS or not PRODUCTS[key].get('active',True):
+        return await callback.answer('Bu mahsulot hozir mavjud emas. Ro‘yxatni yangilang.',show_alert=True)
     await state.update_data(product_key=key)
     await callback.message.edit_text(product_rules_text(key, lang), reply_markup=rules_keyboard(key, lang)); await callback.answer()
 
@@ -1062,6 +2062,8 @@ async def cash_guide(callback: CallbackQuery):
 @dp.callback_query(F.data.startswith("cash_accept:"))
 async def cash_accept(callback: CallbackQuery, state: FSMContext):
     key = callback.data.split(":")[1]; lang = get_user_language(callback.from_user.id)
+    if key not in PRODUCTS or not PRODUCTS[key].get('active',True):
+        return await callback.answer('Mahsulot hozir mavjud emas.',show_alert=True)
     await state.update_data(product_key=key)
     await callback.message.edit_text("Sharh turini tanlang:" if lang == "uz" else "Выберите тип отзыва:", reply_markup=review_type_keyboard(key, lang)); await callback.answer()
 
@@ -1069,6 +2071,8 @@ async def cash_accept(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("cash_review:"))
 async def cash_review(callback: CallbackQuery, state: FSMContext):
     _, key, review_type = callback.data.split(":"); lang = get_user_language(callback.from_user.id)
+    if key not in PRODUCTS or not PRODUCTS[key].get('active',True) or review_type not in PRODUCTS[key]['options']:
+        return await callback.answer('Tanlov eskirgan. Mahsulotni qayta tanlang.',show_alert=True)
     await state.update_data(product_key=key, review_type=review_type)
     await callback.message.edit_text("📸 Endi «Qoldirilgan sharhlar» bo'limidan skrinshot yuboring." if lang == "uz" else "📸 Теперь отправьте скриншот из раздела «Оставленные отзывы».")
     await state.set_state(CashbackState.waiting_screenshot); await callback.answer()
@@ -1101,13 +2105,16 @@ async def cashback_card(message: Message, state: FSMContext):
 @dp.message(CashbackState.waiting_card_owner)
 async def cashback_owner(message: Message, state: FSMContext):
     lang = get_user_language(message.from_user.id); data = await state.get_data(); request_id = uuid.uuid4().hex[:10]
-    key=data["product_key"]; review=data["review_type"]; amount=PRODUCTS[key]["options"][review]
+    key=data['product_key'];review=data['review_type']
+    if key not in PRODUCTS or not PRODUCTS[key].get('active',True) or review not in PRODUCTS[key]['options']:
+        await state.clear();return await message.answer('Mahsulot yoki cashback sharti yangilangan. Iltimos, arizani qaytadan boshlang.',reply_markup=main_menu(lang))
+    amount=PRODUCTS[key]['options'][review]
     conn=db(); cur=conn.cursor()
     cur.execute("""INSERT INTO cashback_requests (request_id,telegram_id,username,full_name,language,card_number,card_owner,status,amount,created_at,updated_at,product_key,product_name,review_type,requested_amount,screenshot_file_id,screenshot_unique_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (request_id,message.from_user.id,message.from_user.username or "",message.from_user.full_name or "",lang,data["card_number"],message.text.strip(),"pending",0,now_text(),now_text(),key,PRODUCTS[key][lang],review,amount,data["screenshot_file_id"],data["screenshot_unique_id"]))
     conn.commit(); conn.close(); item=get_cashback_request_new(request_id)
     sent=await bot.send_photo(ADMIN_ID,item["screenshot_file_id"],caption=admin_cashback_caption(item),reply_markup=cashback_admin_keyboard_new(item))
     update_cashback_new(request_id,admin_chat_id=sent.chat.id,admin_message_id=sent.message_id)
-    await message.answer("✅ Cashback arizangiz qabul qilindi. Admin 3 kun ichida ko'rib chiqadi." if lang == "uz" else "✅ Заявка принята. Администратор рассмотрит её в течение 3 дней.",reply_markup=main_menu(lang))
+    await message.answer(render_notice('cash_received',lang,item),reply_markup=main_menu(lang))
     await state.clear()
 
 
@@ -1118,32 +2125,63 @@ async def cash_approve(callback: CallbackQuery):
     if not item or item["status"]!="pending": await callback.answer("Ariza allaqachon ko'rib chiqilgan.",show_alert=True); return
     update_cashback_new(request_id,status="approved",amount=amount); item=get_cashback_request_new(request_id)
     await edit_admin_cashback_card(item,cashback_approved_keyboard_new(request_id))
-    lang=item["language"]; review=REVIEW_LABELS[item["review_type"]][lang]
-    await bot.send_message(item["telegram_id"],f"✅ Cashback arizangiz tasdiqlandi.\n\n{review} uchun {money(amount)} tasdiqlandi.\nTo'lov 3 kun ichida amalga oshiriladi." if lang=="uz" else f"✅ Заявка одобрена.\n\nЗа {review} одобрено {money(amount)}.\nВыплата будет произведена в течение 3 дней.")
+    lang=item['language']
+    await bot.send_message(item['telegram_id'],render_notice('approved',lang,item),reply_markup=main_menu(lang))
     await callback.answer("Tasdiqlandi.")
 
 
-CLOSE_LABELS={"wrong_shop":"Do'konga tegishli emas","not_published":"Sharh publikatsiya qilinmagan","bad_screenshot":"Skrinshot noto'g'ri","duplicate":"Avval cashback olingan","expired":"3 kunlik muddat o'tgan","rejected":"Rad etildi"}
+CLOSE_LABELS={"wrong_shop":"Do'konga tegishli emas","not_published":"Sharh publikatsiya qilinmagan","bad_screenshot":"Skrinshot noto'g'ri","duplicate":"Avval cashback olingan","expired":"3 kunlik muddat o'tgan","rejected":"Rad etildi","no_photo":"Rasmli sharh yo‘q"}
 
 @dp.callback_query(F.data.startswith("cash_close:"))
-async def cash_close(callback: CallbackQuery):
+async def cash_close(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID: await callback.answer("Ruxsat yo'q.",show_alert=True); return
     _,request_id,reason=callback.data.split(":"); item=get_cashback_request_new(request_id)
     if not item or item["status"] in ["paid","rejected"]: await callback.answer("Ariza yakunlangan.",show_alert=True); return
-    update_cashback_new(request_id,status="rejected",amount=0,close_reason=CLOSE_LABELS[reason]); item=get_cashback_request_new(request_id); await edit_admin_cashback_card(item,None)
-    uz={"wrong_shop":"❌ Sharh bizning do'konimiz mahsulotiga tegishli emas.","not_published":"⏳ Sharh publikatsiya bo'lgandan keyin yangi ariza yuboring.","bad_screenshot":"📸 Skrinshot noto'g'ri. To'g'ri skrinshot bilan yangi ariza yuboring.","duplicate":"🔁 Ushbu sharh uchun cashback avval berilgan.","expired":"📅 Sharh publikatsiyasidan keyin 3 kunlik muddat o'tgan.","rejected":"❌ Cashback arizangiz rad etildi."}
-    ru={"wrong_shop":"❌ Отзыв относится не к товару нашего магазина.","not_published":"⏳ Отправьте новую заявку после публикации отзыва.","bad_screenshot":"📸 Скриншот неверный. Отправьте новую заявку.","duplicate":"🔁 Cashback за этот отзыв уже выплачен.","expired":"📅 После публикации прошло более 3 дней.","rejected":"❌ Заявка отклонена."}
-    await bot.send_message(item["telegram_id"],(ru if item["language"]=="ru" else uz)[reason]+("\n\nℹ️ Эта заявка закрыта." if item["language"]=="ru" else "\n\nℹ️ Ushbu ariza yopildi."),reply_markup=main_menu(item["language"]))
+    if reason=='rejected':
+        await state.update_data(nx_reject_request_id=request_id)
+        await state.set_state(TemplateManageState.reject_reason)
+        await callback.message.answer('❌ Rad etish sababini O‘ZBEKCHA yozing. Ruscha sababni keyingi bosqichda so‘raymiz. /cancel — bekor qilish')
+        await callback.answer();return
+    if reason not in CLOSE_LABELS:
+        await callback.answer('Noma’lum sabab',show_alert=True);return
+    update_cashback_new(request_id,status='rejected',amount=0,close_reason=CLOSE_LABELS[reason])
+    item=get_cashback_request_new(request_id)
+    await edit_admin_cashback_card(item,None)
+    code={'wrong_shop':'wrong','not_published':'unpublished','bad_screenshot':'bad','duplicate':'duplicate','expired':'expired','no_photo':'no_photo'}[reason]
+    try:
+        await bot.send_message(item['telegram_id'],render_notice(code,item['language'],item),reply_markup=main_menu(item['language']))
+    except Exception as e: logger.error('Rad javobini yuborishda xato: %s',e)
     await callback.answer("Ariza yopildi.")
 
+
+@dp.message(TemplateManageState.reject_reason)
+async def newx_reject_with_reason(m:Message,state:FSMContext):
+    if m.from_user.id!=ADMIN_ID:return
+    if not m.text or not m.text.strip():return await m.answer('Rad etish sababini yozing.')
+    d=await state.get_data();req=d.get('nx_reject_request_id')
+    item=get_cashback_request_new(req)
+    if not item or item['status']!='pending':
+        await state.clear();return await m.answer('Ariza topilmadi yoki avval ko‘rib chiqilgan.')
+    # Admin yozgan sabab tarjima qilinmaydi; ruscha mijoz uchun ruscha sababni alohida so‘raymiz.
+    if item['language']=='ru' and not d.get('nx_reason_uz'):
+        await state.update_data(nx_reason_uz=m.text.strip())
+        return await m.answer('🇷🇺 Endi RUSCHA sababni yozing:')
+    reason=m.text.strip() if item['language']=='ru' else m.text.strip()
+    update_cashback_new(req,status='rejected',amount=0,close_reason=d.get('nx_reason_uz',reason))
+    item=get_cashback_request_new(req)
+    await edit_admin_cashback_card(item,None)
+    try:await bot.send_message(item['telegram_id'],render_notice('rejected',item['language'],item,reason),reply_markup=main_menu(item['language']))
+    except Exception as e: logger.error('Rad javob xato: %s',e)
+    await state.clear();await m.answer('✅ Rad javobi mijoz tilida yuborildi.',reply_markup=admin_main_keyboard())
 
 @dp.callback_query(F.data.startswith("cash_paid:"))
 async def cash_paid(callback: CallbackQuery):
     if callback.from_user.id != ADMIN_ID: await callback.answer("Ruxsat yo'q.",show_alert=True); return
     request_id=callback.data.split(":")[1]; item=get_cashback_request_new(request_id)
     if not item or item["status"]!="approved": await callback.answer("Avval summani tasdiqlang.",show_alert=True); return
-    update_cashback_new(request_id,status="paid"); item=get_cashback_request_new(request_id); await edit_admin_cashback_card(item,None)
-    await bot.send_message(item["telegram_id"],f"✅ Cashback kartangizga o'tkazildi.\n\n💵 Summa: {money(item['amount'])}\n\nChek kerak bo'lsa menyudagi «Chek so'rash» tugmasini bosing." if item["language"]=="uz" else f"✅ Cashback переведён на карту.\n\n💵 Сумма: {money(item['amount'])}\n\nЕсли нужен чек, нажмите «Запросить чек».",reply_markup=cashback_paid_menu(item["language"]))
+    update_cashback_new(request_id,status="paid",paid_at=now_text()); item=get_cashback_request_new(request_id); await edit_admin_cashback_card(item,None)
+    lang=item['language']
+    await bot.send_message(item['telegram_id'],render_notice('paid',lang,item),reply_markup=cashback_paid_menu(lang))
     await callback.answer("To'landi.")
 
 
@@ -1321,12 +2359,7 @@ async def complaint_problem_image(message: Message, state: FSMContext):
 
     save_complaint(complaint_id, message, lang, final_data)
 
-    await message.answer(
-        "✅ Shikoyatingiz qabul qilindi.\n\nMurojaatingiz admin tomonidan ko'rib chiqiladi. Javob shu bot orqali yuboriladi.\n\nRahmat!"
-        if lang == "uz"
-        else "✅ Ваша жалоба принята.\n\nОбращение будет рассмотрено администратором. Ответ придёт в этом боте.\n\nСпасибо!",
-        reply_markup=main_menu(lang)
-    )
+    await message.answer(render_notice('received',lang,{'complaint_id':complaint_id}),reply_markup=main_menu(lang))
 
     if ADMIN_ID:
         try:
@@ -1418,15 +2451,8 @@ async def complaint_done(callback: CallbackQuery):
     lang = item["language"]
 
     try:
-        await bot.send_message(
-            item["telegram_id"],
-            "✅ Shikoyatingiz ko'rib chiqildi.\n\nMurojaatingiz uchun rahmat."
-            if lang == "uz"
-            else "✅ Ваша жалоба рассмотрена.\n\nСпасибо за обращение.",
-            reply_markup=main_menu(lang)
-        )
-    except Exception as e:
-        logger.error(f"Complaint done xabarini yuborishda xato: {e}")
+        await bot.send_message(item['telegram_id'],render_notice('resolved',lang,item),reply_markup=main_menu(lang))
+    except Exception as e: logger.error('Complaint done xato: %s',e)
 
     update_complaint_status(complaint_id, "done")
     await callback.message.answer("✅ Shikoyat ko'rib chiqildi deb belgilandi.")
@@ -1449,15 +2475,8 @@ async def complaint_reject(callback: CallbackQuery):
     lang = item["language"]
 
     try:
-        await bot.send_message(
-            item["telegram_id"],
-            "❌ Shikoyatingiz rad etildi.\n\nAgar qo'shimcha ma'lumot bo'lsa, qayta murojaat qoldirishingiz mumkin."
-            if lang == "uz"
-            else "❌ Ваша жалоба отклонена.\n\nЕсли есть дополнительная информация, вы можете оставить обращение повторно.",
-            reply_markup=main_menu(lang)
-        )
-    except Exception as e:
-        logger.error(f"Complaint reject xabarini yuborishda xato: {e}")
+        await bot.send_message(item['telegram_id'],render_notice('complaint_rejected',lang,item),reply_markup=main_menu(lang))
+    except Exception as e: logger.error('Complaint rejected xato: %s',e)
 
     update_complaint_status(complaint_id, "rejected")
     await callback.message.answer("❌ Shikoyat rad etildi.")
@@ -1622,6 +2641,7 @@ async def admin_panel(message: Message):
         return
 
     stats = get_report_stats()
+    await message.answer("⚙️ NEWX admin paneli",reply_markup=admin_main_keyboard())
     await message.answer(format_report(stats))
 
 
@@ -1723,7 +2743,7 @@ async def admin_free_reply(message: Message, state: FSMContext):
 # =========================
 
 async def send_daily_report():
-    if not ADMIN_ID:
+    if not ADMIN_ID or not is_daily_report_enabled():
         return
     try:
         stats = get_report_stats()
@@ -1739,14 +2759,22 @@ async def send_daily_report():
 # =========================
 
 async def main():
+    _db_pool.open()
+    _db_pool.wait(timeout=30)
     init_db()
+    init_newx_extensions()
+    init_report_settings()
 
     scheduler = AsyncIOScheduler(timezone="Asia/Tashkent")
     scheduler.add_job(send_daily_report, "cron", hour=20, minute=0)
+    scheduler.add_job(newx_monthly_paid_report, "cron", day=1, hour=9, minute=0)
     scheduler.start()
 
     logger.info("Uzum Cashback Bot ishga tushdi...")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        _db_pool.close()
 
 
 if __name__ == "__main__":
